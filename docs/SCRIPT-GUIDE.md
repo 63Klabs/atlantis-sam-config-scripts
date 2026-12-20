@@ -46,6 +46,47 @@ The script warns when the Prefix, ProjectId, or StageId you use are longer than 
 
 The warning is advisory. It does not prompt, stop the script, or change the exit code. The template still enforces its own maximums (Prefix 8, ProjectId 26, StageId 8), and a value over a template maximum is rejected as before. The warning appears in interactive mode, with `--skeleton` and `--skeleton-verbose`, and with `--headless`. In headless mode each warning is written to standard error as a line that begins with `Warning:`, so standard output is unchanged. Only the parameters that the selected template declares are checked. For example, a service role template that declares only Prefix is checked for Prefix alone.
 
+### Name rule for prefix, project_id, and stage_id
+
+The `prefix`, `project_id`, and `stage_id` arguments are used to build file and directory names under `samconfigs/`, `defaults/`, and `local-init/`. Each one must:
+
+- contain only lowercase letters, digits, and dashes
+- not start with a dash
+- not be empty
+
+A value that breaks the rule stops the script with exit status 1 and one `Error:` line per invalid argument on standard error. The check runs before the script pulls from git, signs in to AWS, or reads or writes any file, so a rejected run changes nothing. This applies in interactive mode, with `--skeleton` and `--skeleton-verbose`, and with `--headless`. The optional `stage_id` is checked only when you provide it.
+
+```bash
+# Rejected: uppercase letters and underscores are not allowed
+./cli/config.py pipeline Acme my_app test
+
+# Accepted
+./cli/config.py pipeline acme my-app test
+```
+
+The rule is checked in addition to the template's own limits on these parameters. A value that follows the rule can still be rejected by the template, for example for being too long.
+
+Existing `samconfigs/` directories whose names contain other characters, such as uppercase letters or underscores, must be renamed before the scripts accept them.
+
+In interactive mode, values you type at the `Prefix`, `ProjectId`, and `StageId` prompts, and the name you type for a new stage, are checked against the same rule. An invalid value is reported and you are prompted again. An empty value entered at a prompt is not checked by this rule. Choosing an existing stage from the list is not checked.
+
+### Headless mode and the skeleton file
+
+With `--headless`, the `Prefix`, `ProjectId`, and `StageId` values in the skeleton file must match the `prefix`, `project_id`, and `stage_id` arguments. The arguments decide the samconfig and defaults file names, so a skeleton with different values would produce an inconsistent samconfig. When a value differs, the script exits with status 1 and prints the following on standard error, with one line for each value that differs. The values themselves are not printed.
+
+```text
+Error: skeleton file does not match the arguments:
+  Parameter 'ProjectId' in the skeleton file does not match the project_id argument.
+```
+
+Nothing is written when this happens: no samconfig, no defaults file, and no git commit. The skeleton file is kept so you can correct it or rerun with the right arguments.
+
+- Only the parameters that the template declares are compared.
+- A parameter that is missing or empty in the skeleton is not compared, so an empty `Prefix` is allowed (for example, for templates that permit one).
+- If you leave out `stage_id` but the skeleton holds a non-empty `StageId`, the run fails and the script tells you to pass `stage_id` as the fourth argument.
+
+The skeleton is still validated against the template first. If validation fails, you see the validation errors and the comparison is not run.
+
 ## deploy.py
 
 After configuring a stack, you must deploy it. Although the scripts maintain a samconfig file, it utilizes a template repository hosted in S3, which, oddly, samconfig does not support even though CloudFormation templates can easily import Lambda code and nested stacks from S3.
@@ -57,6 +98,8 @@ For usage info:
 ```bash
 ./cli/deploy.py -h
 ```
+
+The `prefix`, `project_id`, and `stage_id` arguments follow the same name rule as `config.py`: only lowercase letters, digits, and dashes, no leading dash, and not empty. See [Name rule for prefix, project_id, and stage_id](#name-rule-for-prefix-project_id-and-stage_id). A value that breaks the rule stops the script with exit status 1 before it pulls from git, signs in to AWS, or reads any samconfig. This applies with and without `--headless`.
 
 ## import.py
 
@@ -141,6 +184,8 @@ For usage info:
 ```bash
 ./cli/delete.py -h
 ```
+
+The `prefix`, `project_id`, and `stage_id` arguments follow the same name rule as `config.py`: only lowercase letters, digits, and dashes, no leading dash, and not empty. See [Name rule for prefix, project_id, and stage_id](#name-rule-for-prefix-project_id-and-stage_id). A value that breaks the rule stops the script with exit status 1 before it shows the caution banner, pulls from git, signs in to AWS, or changes any file.
 
 The delete.py script has the following features to aid in clean-up:
 

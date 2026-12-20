@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 
-VERSION = "v0.0.3/2025-08-26"
+VERSION = "v0.0.4/2026-12-19"
 # Created by Chad Kluck with AI assistance from Amazon Q Developer
 
 # Usage Information:
@@ -23,7 +23,7 @@ import string
 from lib.aws_session import AWSSessionManager
 from lib.logger import ScriptLogger, Log
 from lib.tools import Colorize
-from lib.atlantis import DefaultsLoader
+from lib.atlantis import DefaultsLoader, Utils
 from lib.gitops import Git
 
 if sys.version_info[0] < 3:
@@ -74,6 +74,10 @@ class StackDestroyer:
         """Validate arguments"""
         if self.infra_type not in VALID_INFRA_TYPES:
             raise click.UsageError(f"Invalid infra_type. Must be one of {VALID_INFRA_TYPES}")
+
+        name_errors = Utils.get_name_argument_errors(self.prefix, self.project_id, self.stage_id)
+        if name_errors:
+            raise click.UsageError('\n'.join(name_errors))
 
     def get_settings_dir(self) -> Path:
         """Get the settings directory path"""
@@ -692,6 +696,7 @@ def parse_args() -> argparse.Namespace:
 def main():
     
     args = parse_args()
+    Utils.exit_on_name_argument_errors(args.prefix, args.project_id, args.stage_id)
     Log.info(f"{sys.argv}")
     Log.info(f"Version: {VERSION}")
     

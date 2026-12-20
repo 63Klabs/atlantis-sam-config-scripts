@@ -260,7 +260,10 @@ class TestHeadlessWarns:
         """Warning text is on stderr, not stdout, and save_config is called once."""
         skeleton = _valid_skeleton(prefix='acmecorp')
 
-        mock_save, _ = _run_headless(skeleton, dict(ALL_THREE_PARAMETERS))
+        mock_save, _ = _run_headless(
+            skeleton, dict(ALL_THREE_PARAMETERS),
+            args=_make_headless_args(prefix='acmecorp'),
+        )
 
         captured = capsys.readouterr()
         assert 'Warning: Prefix is 8 characters' in captured.err
@@ -306,7 +309,10 @@ class TestHeadlessMissingStageId:
         """The run completes and no StageId warning line is printed."""
         skeleton = _valid_skeleton(prefix='acmecorp', include_stage_id=False)
 
-        mock_save, _ = _run_headless(skeleton, dict(ALL_THREE_PARAMETERS))
+        mock_save, _ = _run_headless(
+            skeleton, dict(ALL_THREE_PARAMETERS),
+            args=_make_headless_args(prefix='acmecorp'),
+        )
 
         captured = capsys.readouterr()
         assert 'Warning: Prefix is 8 characters' in captured.err

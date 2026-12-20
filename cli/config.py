@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 
-VERSION = "v0.2.0/2026-11-15"
+VERSION = "v0.2.1/2026-12-19"
 # Created by Chad Kluck with AI assistance from Amazon Q Developer
 # GitHub Copilot assisted in color formats of output and prompts
 
@@ -32,7 +32,7 @@ import botocore
 from lib.aws_session import AWSSessionManager, TokenRetrievalError
 from lib.logger import ScriptLogger, Log, ConsoleAndLog
 from lib.tools import Colorize
-from lib.atlantis import FileNameListUtils, DefaultsLoader, TagUtils, Utils
+from lib.atlantis import FileNameListUtils, DefaultsLoader, TagUtils, Utils, NAME_ARGUMENT_RULE_TEXT
 from lib.gitops import Git
 from lib.codecommit_utils import CodeCommitUtils
 
@@ -198,6 +198,10 @@ class ConfigManager:
         if self.infra_type == 'service-role' and self.project_id not in temp_valid_infra_types:
             raise click.UsageError(f"project_id must be one of {temp_valid_infra_types}")
 
+        # prefix, project_id, and stage_id are used to build file paths, so they must follow the name rule
+        name_errors = Utils.get_name_argument_errors(self.prefix, self.project_id, self.stage_id)
+        if name_errors:
+            raise click.UsageError('\n'.join(name_errors))
 
     def prompt_for_parameters(self, parameter_groups: List, parameters: Dict, defaults: Dict) -> Dict:
         """
@@ -326,6 +330,11 @@ class ConfigManager:
                     
                     # Validate and store parameter
                     validation_result = self.validate_parameter(value, param_def)
+                    if (validation_result.get("valid", False)
+                            and value
+                            and param_name in ('Prefix', 'ProjectId', 'StageId')
+                            and not Utils.is_valid_name_argument(value)):
+                        validation_result = {"valid": False, "reason": f"{param_name} {NAME_ARGUMENT_RULE_TEXT}"}
                     if validation_result.get("valid", False):
                         values[param_name] = value
 
@@ -2300,6 +2309,7 @@ class ConfigManager:
                 * If 'test' exists, suggests 'beta'
                 * If 'beta' exists, suggests 'prod'
             - Empty stage names are not allowed
+            - A new stage name must contain only lowercase letters, digits, and dashes, and must not start with a dash. A stage selected from the list is not checked
 
         Example:
             >>> config = {'deployments': {'test': {}, 'beta': {}}}
@@ -2340,10 +2350,12 @@ class ConfigManager:
                 # Prompt the user to enter a name for the stage and it cannot be empty
                 while True:
                     stage_id = Colorize.prompt("Enter a name for the new stage", next_logical_stage, str)
-                    if stage_id:
-                        break
-                    else:
+                    if not stage_id:
                         click.echo(Colorize.error("Stage name cannot be empty"))
+                    elif not Utils.is_valid_name_argument(stage_id):
+                        click.echo(Colorize.error(f"stage_id {NAME_ARGUMENT_RULE_TEXT}"))
+                    else:
+                        break
         self.stage_id = stage_id
         return stage_id
 
@@ -2758,6 +2770,82 @@ def show_name_length_warnings(
             pass
 
 
+def get_skeleton_name_mismatches(
+    parameter_values: Dict,
+    parameters: Optional[Dict],
+    prefix: Optional[str],
+    project_id: Optional[str],
+    stage_id: Optional[str],
+) -> List[str]:
+    """Describe skeleton values that differ from the name arguments.
+
+    Compares the skeleton's ``Prefix``, ``ProjectId``, and ``StageId`` with the
+    ``prefix``, ``project_id``, and ``stage_id`` arguments. Only parameters the
+    template declares are compared, and a missing or empty skeleton value
+    passes (an empty ``Prefix`` is allowed by some templates). When the stage
+    is omitted (``None`` or ``'default'``) and the skeleton holds a non-empty
+    ``StageId``, that is a mismatch and a hint line follows it.
+
+    The function performs no I/O. The returned lines never contain either
+    value, so they are safe to print and log.
+
+    Args:
+        parameter_values: Active stage overrides from the skeleton file. A
+            value that is not a ``dict`` is treated as an empty dict.
+        parameters: Template parameter definitions from
+            ``get_template_parameters()``. ``None`` is treated as an empty
+            dict.
+        prefix: The ``prefix`` argument.
+        project_id: The ``project_id`` argument.
+        stage_id: The ``stage_id`` argument. ``None`` or ``'default'`` means
+            the stage was omitted.
+
+    Returns:
+        Lines describing each mismatch, in the order ``Prefix``,
+        ``ProjectId``, ``StageId``. An empty list means no mismatch.
+
+    Example:
+        >>> get_skeleton_name_mismatches(
+        ...     {'Prefix': 'acme', 'ProjectId': 'other'},
+        ...     {'Prefix': {}, 'ProjectId': {}}, 'acme', 'myapp', 'dev')
+        ["Parameter 'ProjectId' in the skeleton file does not match the project_id argument."]
+    """
+    if not isinstance(parameter_values, dict):
+        parameter_values = {}
+    if parameters is None:
+        parameters = {}
+
+    is_stage_omitted = stage_id is None or stage_id == 'default'
+    lines: List[str] = []
+
+    for param, argument_name, argument_value in (
+        ('Prefix', 'prefix', prefix),
+        ('ProjectId', 'project_id', project_id),
+        ('StageId', 'stage_id', stage_id),
+    ):
+        if param not in parameters:
+            continue
+
+        skeleton_value = parameter_values.get(param)
+        if skeleton_value is None or skeleton_value == '':
+            continue
+
+        mismatch_line = (
+            f"Parameter '{param}' in the skeleton file does not match "
+            f"the {argument_name} argument."
+        )
+
+        if param == 'StageId' and is_stage_omitted:
+            lines.append(mismatch_line)
+            lines.append("Pass stage_id as the fourth argument.")
+            continue
+
+        if skeleton_value != argument_value:
+            lines.append(mismatch_line)
+
+    return lines
+
+
 def warn_if_final_names_exceed(
     initial_names: Tuple[Optional[str], Optional[str], Optional[str]],
     parameter_values: Dict,
@@ -2864,6 +2952,8 @@ Notes:
     --deploy only takes effect when paired with --headless.
     --skeleton-verbose includes parameter descriptions and constraints in the skeleton.
     If both --skeleton and --skeleton-verbose are provided, --skeleton-verbose wins.
+    prefix, project_id, and stage_id must contain only lowercase letters, digits, and dashes, and must not start with a dash.
+    In --headless mode, Prefix, ProjectId, and StageId in the skeleton file must match the arguments. An empty Prefix is allowed.
     A warning is shown when Prefix, ProjectId, or StageId exceed the recommended lengths (Prefix 6, ProjectId 20, StageId 6; Prefix+ProjectId 28; all three 32). It does not stop the run.
 
 """
@@ -3136,6 +3226,20 @@ def run_headless_mode(args):
         .get('parameter_overrides', {})
     )
 
+    # The skeleton was found by the arguments, so they are the source of truth
+    # for names. A differing skeleton value would split the samconfig: paths and
+    # the stack name follow the arguments while parameter_overrides follow the
+    # skeleton.
+    mismatch_lines = get_skeleton_name_mismatches(
+        parameter_values, parameters,
+        args.prefix, args.project_id, args.stage_id
+    )
+    if mismatch_lines:
+        for line in mismatch_lines:
+            Log.error(line)
+        sys.exit('\n'.join(["Error: skeleton file does not match the arguments:"]
+                           + [f"  {line}" for line in mismatch_lines]))
+
     # Advisory name length warning (stderr in headless mode). Runs after the
     # validation exit so it never masks validation errors, and never blocks.
     show_name_length_warnings(
@@ -3315,6 +3419,7 @@ def main():
     try:
         args = parse_args()
         validate_mode_flags(args)
+        Utils.exit_on_name_argument_errors(args.prefix, args.project_id, args.stage_id)
 
         # Route to skeleton or headless mode if flags are set
         if args.skeleton or args.skeleton_verbose:

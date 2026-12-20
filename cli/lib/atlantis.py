@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 
-VERSION = "v0.2.0/2026-08-06"
+VERSION = "v0.3.0/2026-12-19"
 # Developed by Chad Kluck with AI assistance from Amazon Q Developer
 
 """
@@ -8,6 +8,7 @@ Tools specific to Atlantis cli
 """
 
 import json
+import re
 from pathlib import Path
 from typing import List, Dict, Optional
 import sys
@@ -16,6 +17,20 @@ import click
 
 from .logger import Log, ConsoleAndLog
 from .tools import Colorize, Strings
+
+# Allowlist for the prefix, project_id, and stage_id arguments. These values are
+# joined into paths under samconfigs/, defaults/, and local-init/, so anything
+# that could act as a path separator, a parent reference, a drive letter, or a
+# control character must be rejected before a path is built. Lowercase letters,
+# digits, and dashes match every Atlantis template and S3 bucket naming.
+# This is a path-safety rule only. Templates still apply their own
+# AllowedPattern, MinLength, and MaxLength when the values are validated.
+NAME_ARGUMENT_PATTERN = r'^[a-z0-9][a-z0-9-]*$'
+NAME_ARGUMENT_RULE_TEXT = (
+    "must contain only lowercase letters, digits, and dashes, "
+    "must not start with a dash, and must not be empty"
+)
+_NAME_ARGUMENT_REGEX = re.compile(NAME_ARGUMENT_PATTERN)
 
 # -------------------------------------------------------------------------
 # - Tag Utilities
@@ -232,6 +247,116 @@ class TagUtils:
 # -------------------------------------------------------------------------
 
 class Utils:
+
+    @staticmethod
+    def is_valid_name_argument(value) -> bool:
+        """Check whether one value satisfies the name argument rule.
+
+        The rule is defined by NAME_ARGUMENT_PATTERN. The whole string must
+        match, so a value with a trailing newline (for example 'acme\\n') is
+        invalid. This method does no I/O, no logging, and never exits.
+
+        Args:
+            value: The value to check. Any type is accepted. A value that is
+                not a str, including None, is invalid.
+
+        Returns:
+            bool: True if value is a str that matches the rule, otherwise
+                False.
+
+        Example:
+            >>> Utils.is_valid_name_argument('my-app')
+            True
+            >>> Utils.is_valid_name_argument('bad/name')
+            False
+        """
+        return isinstance(value, str) and _NAME_ARGUMENT_REGEX.fullmatch(value) is not None
+
+    @staticmethod
+    def get_name_argument_errors(prefix, project_id, stage_id=None) -> List[str]:
+        """Collect one error message per name argument that breaks the name rule.
+
+        The arguments are checked in the order prefix, project_id, stage_id.
+        An empty string or None is invalid for prefix and project_id. A
+        stage_id of None or 'default' is an omitted stage and is not checked,
+        but an empty string stage_id is checked and reported. Messages name the
+        argument and state NAME_ARGUMENT_RULE_TEXT. They never contain the
+        value. This method does no I/O, no logging, never exits, and does not
+        raise for str or None input.
+
+        Args:
+            prefix: The prefix argument. Invalid when it is None, empty, or
+                breaks the name rule.
+            project_id: The project_id argument. Invalid when it is None,
+                empty, or breaks the name rule.
+            stage_id: The stage_id argument. Defaults to None. None and
+                'default' mean the stage was omitted and skip the check.
+
+        Returns:
+            List[str]: One message per invalid argument, in the order prefix,
+                project_id, stage_id. An empty list when all checked arguments
+                are valid.
+
+        Example:
+            >>> Utils.get_name_argument_errors('acme', 'my-app', 'test')
+            []
+            >>> Utils.get_name_argument_errors('bad/name', 'my-app')
+            ['prefix must contain only lowercase letters, digits, and dashes, must not start with a dash, and must not be empty']
+        """
+        errors = []
+
+        if not Utils.is_valid_name_argument(prefix):
+            errors.append(f"prefix {NAME_ARGUMENT_RULE_TEXT}")
+
+        if not Utils.is_valid_name_argument(project_id):
+            errors.append(f"project_id {NAME_ARGUMENT_RULE_TEXT}")
+
+        is_stage_omitted = stage_id is None or stage_id == 'default'
+        if not is_stage_omitted and not Utils.is_valid_name_argument(stage_id):
+            errors.append(f"stage_id {NAME_ARGUMENT_RULE_TEXT}")
+
+        return errors
+
+    @staticmethod
+    def exit_on_name_argument_errors(prefix, project_id, stage_id=None) -> None:
+        """Log and exit with status 1 when a name argument breaks the name rule.
+
+        This is the only one of the name argument methods with side effects.
+        It calls get_name_argument_errors and returns when there are no
+        errors. Otherwise it writes each message to the log with Log.error,
+        then calls sys.exit with a string made of one "Error: <message>" line
+        per message. sys.exit with a string prints the string to standard
+        error and exits with status 1. Messages never contain the value.
+
+        Args:
+            prefix: The prefix argument.
+            project_id: The project_id argument.
+            stage_id: The stage_id argument. Defaults to None. None and
+                'default' mean the stage was omitted and skip the check.
+
+        Returns:
+            None: Returns only when all checked arguments are valid.
+
+        Raises:
+            SystemExit: When any checked argument is invalid. The code is the
+                joined "Error: <message>" string, so the process exits with
+                status 1 and the text is printed to standard error.
+
+        Example:
+            >>> Utils.exit_on_name_argument_errors('acme', 'my-app', 'test')
+            >>> Utils.exit_on_name_argument_errors('bad/name', 'my-app')
+            Traceback (most recent call last):
+            ...
+            SystemExit: Error: prefix must contain only lowercase letters, digits, and dashes, must not start with a dash, and must not be empty
+        """
+        errors = Utils.get_name_argument_errors(prefix, project_id, stage_id)
+        if not errors:
+            return
+
+        for message in errors:
+            Log.error(message)
+
+        sys.exit('\n'.join(f"Error: {message}" for message in errors))
 
     @staticmethod
     def make_selection_from_list(options: List[str],

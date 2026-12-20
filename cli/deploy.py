@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 
-VERSION = "v0.2.0/2026-08-06"
+VERSION = "v0.2.1/2026-12-19"
 # Created by Chad Kluck with AI assistance from Amazon Q Developer and Kiro
 # GitHub Copilot assisted in color formats of output and prompts
 
@@ -118,7 +118,7 @@ import click
 
 from lib.aws_session import AWSSessionManager
 from lib.logger import ScriptLogger, ConsoleAndLog, Log
-from lib.atlantis import DefaultsLoader, SamconfigReader
+from lib.atlantis import DefaultsLoader, SamconfigReader, Utils
 from lib.gitops import Git
 from lib.tools import Colorize
 
@@ -1560,6 +1560,7 @@ def parse_args() -> argparse.Namespace:
 def main() -> int:
     
     args = parse_args()
+    Utils.exit_on_name_argument_errors(args.prefix, args.project_id, args.stage_id)
     Log.info(f"{sys.argv}")
     Log.info(f"Version: {VERSION}")
 

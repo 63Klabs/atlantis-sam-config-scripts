@@ -9,6 +9,23 @@ To update your local cli scripts from GitHub repository:
 - The scripts are still in BETA and features are still being added and tested.
 - Report any issues or requests via the [Issues page in the GitHub repository](https://github.com/63Klabs/atlantis-sam-config-scripts/issues)
 
+## v0.0.23 (unreleased)
+
+### Security
+- **Script: config.py v0.2.1** - Rejected `prefix`, `project_id`, and `stage_id` values that contain anything other than lowercase letters, digits, and dashes, or that start with a dash [Spec: 0-0-23-config-py-validate-prefix-and-project-id](.kiro/specs/0-0-23-config-py-validate-prefix-and-project-id/), addresses [#18](https://github.com/63Klabs/atlantis-sam-config-scripts/issues/18)
+  - The check runs before any file, git, or AWS access, in interactive, `--skeleton`, and `--headless` modes. An invalid value stops the run with a clear error and exit status 1.
+  - In headless mode the run also fails when the skeleton's `Prefix`, `ProjectId`, or `StageId` differs from the command-line arguments. An empty `Prefix` is allowed. The skeleton file is kept so it can be corrected.
+  - Values typed at the Prefix, ProjectId, and StageId prompts, and at the new-stage prompt, are checked the same way. The prompt asks again after an invalid value.
+  - Template validation still applies its own allowed patterns and lengths.
+  - Existing samconfig directories whose names contain other characters (for example uppercase letters or underscores) must be renamed before these scripts accept them.
+- **Script: deploy.py v0.2.1** - Rejected the same `prefix`, `project_id`, and `stage_id` values before any git, AWS, or file access [Spec: 0-0-23-config-py-validate-prefix-and-project-id](.kiro/specs/0-0-23-config-py-validate-prefix-and-project-id/), addresses [#18](https://github.com/63Klabs/atlantis-sam-config-scripts/issues/18)
+  - Existing samconfig directories whose names contain other characters (for example uppercase letters or underscores) must be renamed before these scripts accept them.
+- **Script: delete.py v0.0.4** - Rejected the same `prefix`, `project_id`, and `stage_id` values before any git, AWS, or file access [Spec: 0-0-23-config-py-validate-prefix-and-project-id](.kiro/specs/0-0-23-config-py-validate-prefix-and-project-id/), addresses [#18](https://github.com/63Klabs/atlantis-sam-config-scripts/issues/18)
+  - Existing samconfig directories whose names contain other characters (for example uppercase letters or underscores) must be renamed before these scripts accept them.
+- **Library: atlantis.py v0.3.0** - Added the name rule and its helpers [Spec: 0-0-23-config-py-validate-prefix-and-project-id](.kiro/specs/0-0-23-config-py-validate-prefix-and-project-id/), addresses [#18](https://github.com/63Klabs/atlantis-sam-config-scripts/issues/18)
+  - Added `NAME_ARGUMENT_PATTERN`, `NAME_ARGUMENT_RULE_TEXT`, `Utils.is_valid_name_argument()`, `Utils.get_name_argument_errors()`, and `Utils.exit_on_name_argument_errors()`
+
+
 ## v0.0.22 (2026-11-15)
 
 ### Added

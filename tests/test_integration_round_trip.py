@@ -124,7 +124,7 @@ class TestFullRoundTrip:
         """
         Full round trip:
         1. Start with a skeleton containing Prefix='acme'
-        2. Modify Prefix to 'newprefix'
+        2. Modify Prefix to 'newprefix' (the prefix argument matches the skeleton)
         3. Run headless mode
         4. Verify save_config receives the modified 'newprefix' value
         """
@@ -132,7 +132,7 @@ class TestFullRoundTrip:
         skeleton = _sample_skeleton()
         skeleton['deployments']['dev']['deploy']['parameters']['parameter_overrides']['Prefix'] = 'newprefix'
 
-        args = _make_headless_args()
+        args = _make_headless_args(prefix='newprefix')
 
         # Write skeleton to a real temp file so the round trip uses actual file I/O
         with tempfile.NamedTemporaryFile(mode='w', suffix='.json', delete=False) as tmp:
@@ -372,13 +372,14 @@ class TestModifiedValuePropagation:
     def test_changed_prefix_reaches_build_config_headless(self, mock_git, mock_subprocess):
         """
         Generate skeleton with default Prefix='acme', change to 'newprefix',
-        run headless, verify 'newprefix' is passed to build_config_headless.
+        run headless with the prefix argument set to match the skeleton
+        ('newprefix'), verify 'newprefix' is passed to build_config_headless.
         """
         skeleton = _sample_skeleton(prefix='acme')
         # Modify the prefix in the skeleton
         skeleton['deployments']['dev']['deploy']['parameters']['parameter_overrides']['Prefix'] = 'newprefix'
 
-        args = _make_headless_args()
+        args = _make_headless_args(prefix='newprefix')
 
         with tempfile.NamedTemporaryFile(mode='w', suffix='.json', delete=False) as tmp:
             json.dump(skeleton, tmp)
