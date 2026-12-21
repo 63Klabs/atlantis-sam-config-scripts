@@ -208,7 +208,7 @@ Reject `prefix`, `project_id`, and `stage_id` values that break the name rule be
   - Ensure all tests pass, ask the user if questions arise
   - _Requirements: 7.1, 8.11, 9.1 to 9.6_
 
-- [~] 12. Release verification and housekeeping (maintainer task)
+- [x] 12. Release verification and housekeeping (maintainer task)
   - **The agent does not deploy, delete stacks, push commits, or close issues without the maintainer's go-ahead.**
   - **config.py argument check (requirement 10.1):** in a scratch checkout, run `./cli/config.py pipeline bad/name app test --skeleton`. Confirm exit status 1, the `prefix` message on standard error, and no new file or directory (`git status --short`). Do not try values with `..` or a leading `/` against a real checkout.
   - **deploy.py and delete.py (requirement 10.2):** run each with an invalid `prefix` (for example `Acme`). Confirm exit status 1 before the git pull prompt (`deploy.py`) and before the caution banner (`delete.py`).

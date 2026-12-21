@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 
-VERSION = "v0.1.5/2025-06-10"
+VERSION = "v0.2.0/2026-12-21"
 # Created by Chad Kluck with AI assistance from Amazon Q Developer
 
 import os
@@ -20,6 +20,7 @@ from lib.aws_session import AWSSessionManager, TokenRetrievalError
 from lib.logger import ScriptLogger, Log, ConsoleAndLog
 from lib.tools import Colorize
 from lib.atlantis import DefaultsLoader
+from lib.gitops import Git, REQUIRED_BRANCH
 
 if sys.version_info[0] < 3:
     sys.stderr.write("Error: Python 3 is required\n")
@@ -448,8 +449,6 @@ class UpdateManager:
 
 class GitOperationsManager:
     def __init__(self, headless: Optional[bool] = False):
-        self.original_branch = None
-        self.target_branch = None
         self.headless = headless
 
     def confirm_update(self) -> bool:
@@ -461,85 +460,6 @@ class GitOperationsManager:
         click.echo(Colorize.error("WARNING: This will update files in your repository."))
         choice = Colorize.prompt("Type 'UPDATE' to continue", "", str, False)
         return choice == "UPDATE"
-
-    def get_current_branch(self) -> str:
-        """Get the name of the current branch"""
-        try:
-            result = subprocess.run(
-                ["git", "branch", "--show-current"],
-                check=True,
-                capture_output=True,
-                text=True
-            )
-            return result.stdout.strip()
-        except subprocess.CalledProcessError as e:
-            click.echo(Colorize.error(f"Failed to get current branch: {str(e)}"))
-            Log.error(f"Failed to get current branch: {str(e)}")
-            Log.error(f"Error occurred at:\n{traceback.format_exc()}")
-            raise
-
-    def confirm_branch(self) -> bool:
-        """Confirm branch selection and handle branch switching"""
-
-        try:
-            self.original_branch = self.get_current_branch()
-            click.echo(Colorize.output_with_value("Currently on branch:", self.original_branch))
-
-            # prompt until choice is either YES or NO
-            choice = "YES" if self.headless else ""
-            while choice not in ['YES', 'NO']:
-                choice = Colorize.prompt("Continue with current branch? (YES/NO)", "", str, False)
-                if choice not in ['YES', 'NO']:
-                    click.echo(Colorize.error("Please enter 'YES' or 'NO'"))
-            
-            if choice.strip() != 'YES':
-                new_branch = Colorize.prompt("Enter branch name to checkout", "", str, False)
-                
-                # Verify branch exists
-                result = subprocess.run(
-                    ["git", "branch", "--list", new_branch],
-                    check=True,
-                    capture_output=True,
-                    text=True
-                )
-                        
-                if not result.stdout.strip():
-
-                    # prompt until choice is either YES or NO
-                    branch_choice = ""
-                    while branch_choice not in ['YES', 'NO']:
-                        branch_choice = Colorize.prompt(f"Branch '{new_branch}' does not exist. Create it? (YES/NO)", "", str, False)
-                        if branch_choice not in ['YES', 'NO']:
-                            click.echo(Colorize.error("Please enter 'YES' or 'NO'"))
-
-                    if branch_choice.strip() == 'YES':
-                        subprocess.run(
-                            ["git", "checkout", "-b", new_branch],
-                            check=True
-                        )
-                        Log.info(f"Created and checked out new branch: {new_branch}")
-                        click.echo(Colorize.output_with_value(f"Created and checked out new branch:", new_branch))
-                    else:
-                        return False
-                else:
-                    subprocess.run(
-                        ["git", "checkout", new_branch],
-                        check=True
-                    )
-                    Log.info(f"Checked out existing branch: {new_branch}")
-                    click.echo(Colorize.output_with_value(f"Checked out existing branch:", new_branch))
-                
-                self.target_branch = new_branch
-            else:
-                self.target_branch = self.original_branch
-            
-            return True
-            
-        except subprocess.CalledProcessError as e:
-            click.echo(Colorize.error(f"Git operation failed: {str(e)}"))
-            Log.error(f"Git operation failed: {str(e)}")
-            Log.error(f"Error occurred at:\n{traceback.format_exc()}")
-            return False
 
     def pull_changes(self) -> bool:
         """Pull latest changes from remote"""
@@ -556,7 +476,8 @@ class GitOperationsManager:
                 ConsoleAndLog.info("Pulling latest changes...")
                 subprocess.run(
                     ["git", "pull"],
-                    check=True
+                    check=True,
+                    cwd=Git.get_repo_root()
                 )
                 return True
             return False
@@ -575,7 +496,8 @@ class GitOperationsManager:
                 ["git", "status", "--porcelain"],
                 check=True,
                 capture_output=True,
-                text=True
+                text=True,
+                cwd=Git.get_repo_root()
             )
             
             if not status.stdout.strip():
@@ -638,17 +560,20 @@ class GitOperationsManager:
                 ConsoleAndLog.info("Committing changes...")
                 subprocess.run(
                     ["git", "add", "."],
-                    check=True
+                    check=True,
+                    cwd=Git.get_repo_root()
                 )
                 subprocess.run(
                     ["git", "commit", "-m", commit_msg],
-                    check=True
+                    check=True,
+                    cwd=Git.get_repo_root()
                 )
 
                 ConsoleAndLog.info("Pushing changes...")
                 subprocess.run(
-                    ["git", "push", "origin", self.target_branch],
-                    check=True
+                    ["git", "push", "origin", REQUIRED_BRANCH],
+                    check=True,
+                    cwd=Git.get_repo_root()
                 )
                 
                 click.echo(Colorize.success("Changes successfully pushed to repository"))
@@ -662,22 +587,6 @@ class GitOperationsManager:
             Log.error(f"Failed to push changes: {str(e)}")
             Log.error(f"Error occurred at:\n{traceback.format_exc()}")
             return False
-
-    def cleanup(self) -> None:
-        """Cleanup and restore original branch if needed"""
-        if (self.original_branch and 
-            self.target_branch and 
-            self.original_branch != self.target_branch):
-            try:
-                ConsoleAndLog.info(f"\nSwitching back to original branch: {self.original_branch}")
-                subprocess.run(
-                    ["git", "checkout", self.original_branch],
-                    check=True
-                )
-            except subprocess.CalledProcessError as e:
-                click.echo(Colorize.error(f"Failed to restore original branch: {str(e)}"))
-                Log.error(f"Failed to restore original branch: {str(e)}")
-                Log.error(f"Error occurred at:\n{traceback.format_exc()}")
 
     def final_confirm_update(self) -> bool:
         """
@@ -832,6 +741,7 @@ The update script will automatically extract files from the "<repository-name>-m
 
 ALL OTHER ZIPS (s3 and locally downloaded) MUST have all files in the base directory of the zip file.
 
+    Run this script from the 'main' branch of your SAM config repository. It stops on any other branch.
 """
 
 def parse_args() -> argparse.Namespace:
@@ -872,6 +782,7 @@ def parse_args() -> argparse.Namespace:
 def main():
 
     args = parse_args()
+    Git.exit_if_not_on_required_branch(headless=args.headless)
     success = False
     zip_loc = None
     git_manager = GitOperationsManager(args.headless)
@@ -893,11 +804,6 @@ def main():
         # Get confirmation to proceed
         if not git_manager.confirm_update():
             ConsoleAndLog.info("Update cancelled by user.")
-            return False
-
-        # Handle branch selection and switching
-        if not git_manager.confirm_branch():
-            ConsoleAndLog.info("Branch operation cancelled by user.")
             return False
 
         # Pull changes if requested
@@ -948,8 +854,6 @@ def main():
         Log.error(f"Error occurred at:\n{traceback.format_exc()}")
         sys.exit(1)
     finally:
-        # Always try to restore original branch
-        git_manager.cleanup()
         print()
         return success
 

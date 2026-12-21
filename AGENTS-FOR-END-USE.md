@@ -15,6 +15,7 @@ AI **SHOULD NOT**:
 * Modify any file in the `docs` directory
 * Modify any file in the `samconfigs` directory
 * Circumvent the SAM Deployment, SAM Configuration, or other processes enforced by the scripts.
+* Create branches, check out a branch other than `main`, or commit to any branch other than `main`. The scripts stop on any other branch.
 
 AI **MAY**:
 

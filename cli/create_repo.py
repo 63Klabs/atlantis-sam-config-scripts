@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 
-VERSION = "v0.2.6/2026-11-15"
+VERSION = "v0.3.0/2026-12-21"
 # Created by Chad Kluck with AI assistance from Amazon Q Developer
 # GitHub Copilot assisted with GitHub operations and color formats of output and prompts
 
@@ -33,6 +33,7 @@ from lib.logger import ScriptLogger, Log, ConsoleAndLog
 from lib.tools import Colorize
 from lib.atlantis import FileNameListUtils, DefaultsLoader, TagUtils
 from lib.gh_utils import GitHubUtils
+from lib.gitops import Git
 
 if sys.version_info[0] < 3:
     sys.stderr.write("Error: Python 3 is required\n")
@@ -1554,6 +1555,8 @@ Notes:
     If seeding a GitHub repository fails, you are asked whether to delete the
     repository (default N). Use --cleanup-on-failure to delete it without a
     prompt, for example in headless or CI/CD runs.
+
+    Run this script from the 'main' branch of your SAM config repository (the repository that contains cli/). It stops on any other branch.
 """
 
 def parse_args() -> argparse.Namespace:
@@ -1623,6 +1626,7 @@ def parse_args() -> argparse.Namespace:
 def main():
     
     args = parse_args()
+    Git.exit_if_not_on_required_branch()
     Log.info(f"{sys.argv}")
     Log.info(f"Version: {VERSION}")
 

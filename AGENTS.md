@@ -75,6 +75,7 @@ Scripts must:
 - Be ran under the `.ve` environment
 - Include a `-h` flag
 - Include the `--profile` option
+- Call `Git.exit_if_not_on_required_branch()` in `main()` immediately after argument parsing (and after the name argument check, where the script has one), before any output, prompt, AWS login, git command, or file access
 - Facilitate the login process if the user is not logged in (utilize cli/lib/aws_session.py)
 - Prompt the user to do a commit and push changes after running a script that updates a samconfig
 - Follow similar behavior in logging, prompting, color use, formatting, etc of existing scripts to make the user experience connected

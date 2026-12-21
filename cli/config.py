@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 
-VERSION = "v0.2.1/2026-12-19"
+VERSION = "v0.3.0/2026-12-21"
 # Created by Chad Kluck with AI assistance from Amazon Q Developer
 # GitHub Copilot assisted in color formats of output and prompts
 
@@ -2955,6 +2955,7 @@ Notes:
     prefix, project_id, and stage_id must contain only lowercase letters, digits, and dashes, and must not start with a dash.
     In --headless mode, Prefix, ProjectId, and StageId in the skeleton file must match the arguments. An empty Prefix is allowed.
     A warning is shown when Prefix, ProjectId, or StageId exceed the recommended lengths (Prefix 6, ProjectId 20, StageId 6; Prefix+ProjectId 28; all three 32). It does not stop the run.
+    Run this script from the 'main' branch of your SAM config repository. It stops on any other branch.
 
 """
 
@@ -3420,6 +3421,7 @@ def main():
         args = parse_args()
         validate_mode_flags(args)
         Utils.exit_on_name_argument_errors(args.prefix, args.project_id, args.stage_id)
+        Git.exit_if_not_on_required_branch(headless=args.headless)
 
         # Route to skeleton or headless mode if flags are set
         if args.skeleton or args.skeleton_verbose:

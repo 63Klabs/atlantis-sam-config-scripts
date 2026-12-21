@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 
-VERSION = "v0.0.1/2025-08-08"
+VERSION = "v0.1.0/2026-12-21"
 # Created by Chad Kluck with AI assistance from Amazon Q Developer
 
 # Usage Information:
@@ -18,6 +18,7 @@ from botocore.exceptions import ClientError
 from lib.aws_session import AWSSessionManager, TokenRetrievalError
 from lib.logger import ScriptLogger, ConsoleAndLog, Log
 from lib.tools import Colorize
+from lib.gitops import Git
 
 if sys.version_info[0] < 3:
     sys.stderr.write("Error: Python 3 is required\n")
@@ -157,6 +158,7 @@ Examples:
     # Use specific region
     report_pipelines_managed_arns_param.py --region us-west-2
 
+    Run this script from the 'main' branch of your SAM config repository. It stops on any other branch.
 """
 
 def parse_args() -> argparse.Namespace:
@@ -187,6 +189,7 @@ def parse_args() -> argparse.Namespace:
 def main():
     try:
         args = parse_args()
+        Git.exit_if_not_on_required_branch()
         Log.info(f"{sys.argv}")
         Log.info(f"Version: {VERSION}")
         

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 
-VERSION = "v0.1.0/2025-03-30"
+VERSION = "v0.2.0/2026-12-21"
 # Created by Chad Kluck with AI assistance from Amazon Q Developer
 # GitHub Copilot assisted in color formats of output and prompts
 
@@ -21,6 +21,7 @@ import yaml
 from lib.aws_session import AWSSessionManager
 from lib.logger import ScriptLogger, ConsoleAndLog, Log
 from lib.tools import Strings
+from lib.gitops import Git
 
 if sys.version_info[0] < 3:
     sys.stderr.write("Error: Python 3 is required\n")
@@ -292,6 +293,8 @@ Examples:
         Import the template as well (YAML)
     --no-browser
         For an AWS SSO login session, whether or not to set the --no-browser flag. 
+
+    Run this script from the 'main' branch of your SAM config repository. It stops on any other branch.
 """
 
 def parse_args() -> argparse.Namespace:
@@ -331,6 +334,7 @@ def parse_args() -> argparse.Namespace:
 
 def main():
     args = parse_args()
+    Git.exit_if_not_on_required_branch()
     Log.info(f"{sys.argv}")
     Log.info(f"Version: {VERSION}")
 

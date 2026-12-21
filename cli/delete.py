@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 
-VERSION = "v0.0.4/2026-12-19"
+VERSION = "v0.1.0/2026-12-21"
 # Created by Chad Kluck with AI assistance from Amazon Q Developer
 
 # Usage Information:
@@ -670,6 +670,8 @@ EPILOG = """
 Examples:
     delete.py pipeline acme mywebapp test --profile ACME_DEV
     delete.py storage acme static-assets --profile ACME_DEV --region us-west-2
+
+    Run this script from the 'main' branch of your SAM config repository. It stops on any other branch.
 """
 
 def parse_args() -> argparse.Namespace:
@@ -697,6 +699,7 @@ def main():
     
     args = parse_args()
     Utils.exit_on_name_argument_errors(args.prefix, args.project_id, args.stage_id)
+    Git.exit_if_not_on_required_branch()
     Log.info(f"{sys.argv}")
     Log.info(f"Version: {VERSION}")
     

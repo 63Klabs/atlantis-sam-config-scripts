@@ -11,6 +11,50 @@ To update your local cli scripts from GitHub repository:
 
 ## v0.0.23 (unreleased)
 
+### Added
+- **Library: gitops.py v0.1.0** - Added the branch check shared by all CLI scripts [Spec: 0-0-23-ensure-scripts-are-running-on-the-main-branch](.kiro/specs/0-0-23-ensure-scripts-are-running-on-the-main-branch/), addresses [#13](https://github.com/63Klabs/atlantis-sam-config-scripts/issues/13)
+  - Added `REQUIRED_BRANCH` (`main`), `GitBranchError`, `Git.get_repo_root()`, `Git.get_current_branch()`, and `Git.exit_if_not_on_required_branch()`
+  - `Git.exit_if_not_on_required_branch()` returns when `main` is checked out. In any other state (another branch, a detached HEAD, a directory that is not a git repository, or git not installed) it exits with status 1. Interactive runs show a red bordered error. Headless runs write `Error:` lines to standard error and nothing to standard output.
+  - The existing `Git` methods `prompt_git_pull()`, `git_commit_and_push()`, `headless_git_pull()`, and `headless_git_commit_and_push()` now run their git commands with `cwd` set to the repository root (the parent of `cli/`), so they act on the repository that contains the scripts regardless of the current directory.
+
+### Changed
+- **Script: config.py v0.3.0** - Stopped the script with exit status 1 unless the SAM config repository has `main` checked out [Spec: 0-0-23-ensure-scripts-are-running-on-the-main-branch](.kiro/specs/0-0-23-ensure-scripts-are-running-on-the-main-branch/), addresses [#13](https://github.com/63Klabs/atlantis-sam-config-scripts/issues/13)
+  - A detached HEAD, a directory that is not a git repository, and a missing git installation also stop the script. The check runs right after the arguments are read (`-h` still works on any branch), before any prompt, AWS login, git command, or file access, in interactive, `--skeleton`, and `--headless` modes.
+  - With `--headless`, the error is written to standard error as `Error:` lines and standard output stays empty.
+  - Git commands now run in the repository that contains `cli/`, not in the current directory.
+- **Script: deploy.py v0.3.0** - Stopped the script with exit status 1 unless the SAM config repository has `main` checked out [Spec: 0-0-23-ensure-scripts-are-running-on-the-main-branch](.kiro/specs/0-0-23-ensure-scripts-are-running-on-the-main-branch/), addresses [#13](https://github.com/63Klabs/atlantis-sam-config-scripts/issues/13)
+  - A detached HEAD, a directory that is not a git repository, and a missing git installation also stop the script. The check runs before the git pull and before any AWS login.
+  - With `--headless`, the error is written to standard error as `Error:` lines and standard output stays empty.
+  - Git commands now run in the repository that contains `cli/`, not in the current directory.
+- **Script: delete.py v0.1.0** - Stopped the script with exit status 1 unless the SAM config repository has `main` checked out [Spec: 0-0-23-ensure-scripts-are-running-on-the-main-branch](.kiro/specs/0-0-23-ensure-scripts-are-running-on-the-main-branch/), addresses [#13](https://github.com/63Klabs/atlantis-sam-config-scripts/issues/13)
+  - A detached HEAD, a directory that is not a git repository, and a missing git installation also stop the script. The check runs before the header, the caution banner, and any AWS login.
+  - Git commands now run in the repository that contains `cli/`, not in the current directory.
+- **Script: update.py v0.2.0** - Stopped the script with exit status 1 unless the SAM config repository has `main` checked out, and removed the branch switching [Spec: 0-0-23-ensure-scripts-are-running-on-the-main-branch](.kiro/specs/0-0-23-ensure-scripts-are-running-on-the-main-branch/), addresses [#13](https://github.com/63Klabs/atlantis-sam-config-scripts/issues/13)
+  - A detached HEAD, a directory that is not a git repository, and a missing git installation also stop the script. The check runs before any prompt or AWS login.
+  - With `--headless`, the error is written to standard error as `Error:` lines and standard output stays empty.
+  - The script no longer asks `Continue with current branch?`, no longer checks out or creates branches, and no longer switches branches after the update. It pushes the update to `main`.
+  - Git commands now run in the repository that contains `cli/`, not in the current directory.
+  - **Action for organizations whose SAM config repository uses another default branch (for example `master`):** rename it to `main` before running `update.py`. See [Rename a master branch to main](docs/SCRIPT-GUIDE.md#rename-a-master-branch-to-main) in the script guide for the full steps, including changing the default branch in CodeCommit or GitHub and updating other clones (`git fetch`, `git checkout main`, `git branch -D master`).
+
+    ```bash
+    # Run in your SAM config repository before running update.py
+    git checkout master
+    git pull
+    git branch -m master main
+    git push -u origin main
+    # Make main the default branch in CodeCommit or GitHub, then delete master on the remote:
+    git push origin --delete master
+    ```
+
+  - **Action for admins of existing installs:** `update.py` does not update `AGENTS.md`. Add this rule to your own `AGENTS.md`, under what AI **SHOULD NOT** do: `Create branches, check out a branch other than main, or commit to any branch other than main. The scripts stop on any other branch.` The updated `AGENTS-FOR-END-USE.md` in the release contains the same rule.
+- **Script: import.py v0.2.0** - Stopped the script with exit status 1 unless the SAM config repository has `main` checked out [Spec: 0-0-23-ensure-scripts-are-running-on-the-main-branch](.kiro/specs/0-0-23-ensure-scripts-are-running-on-the-main-branch/), addresses [#13](https://github.com/63Klabs/atlantis-sam-config-scripts/issues/13)
+  - A detached HEAD, a directory that is not a git repository, and a missing git installation also stop the script. The check runs right after the arguments are read, before any AWS login.
+- **Script: create_repo.py v0.3.0** - Stopped the script with exit status 1 unless the SAM config repository has `main` checked out [Spec: 0-0-23-ensure-scripts-are-running-on-the-main-branch](.kiro/specs/0-0-23-ensure-scripts-are-running-on-the-main-branch/), addresses [#13](https://github.com/63Klabs/atlantis-sam-config-scripts/issues/13)
+  - A detached HEAD, a directory that is not a git repository, and a missing git installation also stop the script. The check runs right after the arguments are read, before any AWS login or repository creation.
+  - The rule applies to the SAM config repository that contains `cli/`. The application repositories this script creates still use the `dev`, `test`, and `main` branches.
+- **Script: report_pipelines_managed_arns_param.py v0.1.0** - Stopped the script with exit status 1 unless the SAM config repository has `main` checked out [Spec: 0-0-23-ensure-scripts-are-running-on-the-main-branch](.kiro/specs/0-0-23-ensure-scripts-are-running-on-the-main-branch/), addresses [#13](https://github.com/63Klabs/atlantis-sam-config-scripts/issues/13)
+  - A detached HEAD, a directory that is not a git repository, and a missing git installation also stop the script. The check runs right after the arguments are read, before any AWS login.
+
 ### Security
 - **Script: config.py v0.2.1** - Rejected `prefix`, `project_id`, and `stage_id` values that contain anything other than lowercase letters, digits, and dashes, or that start with a dash [Spec: 0-0-23-config-py-validate-prefix-and-project-id](.kiro/specs/0-0-23-config-py-validate-prefix-and-project-id/), addresses [#18](https://github.com/63Klabs/atlantis-sam-config-scripts/issues/18)
   - The check runs before any file, git, or AWS access, in interactive, `--skeleton`, and `--headless` modes. An invalid value stops the run with a clear error and exit status 1.

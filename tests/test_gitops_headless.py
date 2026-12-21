@@ -38,7 +38,8 @@ class TestHeadlessGitPull:
         Git.headless_git_pull()
 
         mock_run.assert_called_once_with(
-            ['git', 'pull'], capture_output=True, text=True, check=True
+            ['git', 'pull'], capture_output=True, text=True, check=True,
+            cwd=Git.get_repo_root()
         )
 
     @patch("lib.gitops.subprocess.run")
@@ -83,10 +84,14 @@ class TestHeadlessGitCommitAndPush:
 
         # Verify correct git commands were called in order
         expected_calls = [
-            call(['git', 'add', '.'], check=True, capture_output=True, text=True),
-            call(['git', 'diff', '--cached', '--quiet'], capture_output=True),
-            call(['git', 'commit', '-m', 'test commit message'], check=True, capture_output=True, text=True),
-            call(['git', 'push'], check=True, capture_output=True, text=True),
+            call(['git', 'add', '.'], check=True, capture_output=True, text=True,
+                 cwd=Git.get_repo_root()),
+            call(['git', 'diff', '--cached', '--quiet'], capture_output=True,
+                 cwd=Git.get_repo_root()),
+            call(['git', 'commit', '-m', 'test commit message'], check=True, capture_output=True, text=True,
+                 cwd=Git.get_repo_root()),
+            call(['git', 'push'], check=True, capture_output=True, text=True,
+                 cwd=Git.get_repo_root()),
         ]
         mock_run.assert_has_calls(expected_calls)
 

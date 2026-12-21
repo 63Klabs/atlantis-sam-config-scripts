@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 
-VERSION = "v0.2.1/2026-12-19"
+VERSION = "v0.3.0/2026-12-21"
 # Created by Chad Kluck with AI assistance from Amazon Q Developer and Kiro
 # GitHub Copilot assisted in color formats of output and prompts
 
@@ -1514,6 +1514,8 @@ Examples:
         interactive prompts, automatically performs git pull before deployment and
         git commit and push after successful deployment, and overrides
         confirm_changeset to false regardless of samconfig value.
+
+    Run this script from the 'main' branch of your SAM config repository. It stops on any other branch.
 """
         
 def parse_args() -> argparse.Namespace:
@@ -1561,6 +1563,7 @@ def main() -> int:
     
     args = parse_args()
     Utils.exit_on_name_argument_errors(args.prefix, args.project_id, args.stage_id)
+    Git.exit_if_not_on_required_branch(headless=args.headless)
     Log.info(f"{sys.argv}")
     Log.info(f"Version: {VERSION}")
 

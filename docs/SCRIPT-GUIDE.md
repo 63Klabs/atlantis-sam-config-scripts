@@ -6,9 +6,68 @@ My apologies, but while the scripts are stable, they are still under development
 
 Beyond the tutorials, you can use the `-h` for any of the scripts to receive guidance on their use, arguments, options, and flags.
 
-> NOTE: Since the SAM Configuration repository is the SOURCE of CONFIGURATION TRUTH, be sure to `pull` and `push` changes before updating or deploying, and after updating or deploying. Ensure your changes are properly recorded and saved! (Eventually the scripts will aide in this to prevent mishaps from forgetfulness--happens to the best of us!)
-
 Let's start off with an overview of the scripts.
+
+## Run scripts on the main branch
+
+The SAM config repository is the source of truth for what is deployed. Every script in `cli/` stops with exit status 1 unless the SAM config repository that contains `cli/` has the `main` branch checked out. The check runs right after the arguments are read, before the script prompts, signs in to AWS, runs a git command, or reads or writes any file other than its log. `-h` works on any branch.
+
+This rule applies to the SAM config repository only. The application repositories you create with `create_repo.py` still use the `dev`, `test`, and `main` branches.
+
+There is no option, setting, or environment variable that turns the check off.
+
+When the check fails, an interactive run shows a red, bordered message. A headless run (`--headless`) writes nothing to standard output and writes `Error:` lines to standard error.
+
+| Blocked state | How to fix it |
+|---------------|---------------|
+| Another branch is checked out | Switch to `main` with `git checkout main`. The SAM config repository should have only one branch, so ask an administrator to delete the extra branch. |
+| Detached HEAD | Run `git checkout main`. This also applies after a CI job checks out a commit or tag instead of a branch. |
+| Not a git repository | Run the scripts from a clone of your SAM config repository, not from a downloaded zip. If the directory is a clone, look in `cli/logs/` for the git error. For example, git refuses to read a repository owned by another user ("dubious ownership"). |
+| Git not found | Install git and make sure it is on your `PATH`. |
+
+Agents must not create a branch, check out a branch other than `main`, or commit to any branch other than `main` in the SAM config repository. The scripts stop on any other branch.
+
+### Rename a master branch to main
+
+If your SAM config repository uses `master` (or another name) as its default branch, rename it to `main` before you run `update.py` or any other script. Run these commands in your SAM config repository:
+
+```bash
+# Start from the branch you are renaming and make sure it is current
+git checkout master
+git pull
+
+# Rename it locally and publish it under the new name
+git branch -m master main
+git push -u origin main
+```
+
+Next, make `main` the default branch, so the remote no longer treats `master` as the default.
+
+For CodeCommit:
+
+```bash
+aws codecommit update-default-branch --repository-name your-config-repo --default-branch-name main --profile your-profile
+```
+
+For GitHub, change the default branch under the repository's Settings, or use the GitHub CLI:
+
+```bash
+gh repo edit --default-branch main
+```
+
+Then delete `master` on the remote:
+
+```bash
+git push origin --delete master
+```
+
+Everyone else with a clone then updates it:
+
+```bash
+git fetch
+git checkout main
+git branch -D master
+```
 
 ## create_repo.py
 
@@ -127,13 +186,13 @@ The update script is essential in making sure you have the most current scripts.
 
 The script is very friendly as it will kindly remind, and perform a pull of the configuration repository before proceeding. It will then push all changes back after completion. This ensures that the push/pull step is not forgotten and all subsequent pulls by developers have the new files!
 
+The script runs on the `main` branch only (see [Run scripts on the main branch](#run-scripts-on-the-main-branch)). It no longer offers to switch to or create another branch, and it pushes the update to `main`. If your repository's main branch has another name, see [Rename a master branch to main](#rename-a-master-branch-to-main).
+
 For usage info:
 
 ```bash
 ./cli/update.py -h
 ```
-
-> NOTE: While the update script has pull/push built in, the other scripts do not yet have this implemented. It is on the list of future enhancements!
 
 ## report_pipelines_managed_arns_param.py
 
