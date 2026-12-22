@@ -72,6 +72,16 @@ To update your local cli scripts from GitHub repository:
   - `deploy.py` does not change the samconfig. Rerun `config.py` for the stage to remove the keys.
   - With `--headless`, the warning is one `Warning:` line on standard error.
   - A template that cannot be read or parsed stops the deploy with exit status 1 before any AWS call.
+- **Script: update.py v0.2.1** - Fixed the exit status, which was 0 even when the update failed or was cancelled [Spec: 0-0-23-update-py-always-exits-with-status-0-even-when](.kiro/specs/0-0-23-update-py-always-exits-with-status-0-even-when/), addresses [#19](https://github.com/63Klabs/atlantis-sam-config-scripts/issues/19)
+  - `update.py` exits 0 when the update was applied (pushed, nothing to commit, or push declined) and 1 on any failure or cancellation.
+  - A partial extraction, a failed download, and a failed `git pull`, `git commit`, or `git push` now exit 1. A partial extraction is not pushed, and the error gives the count of failed files and how to restore the working tree.
+  - A failed `git pull` stops headless runs with exit status 1. Interactive runs ask `Continue despite git pull failure?` (default no) and exit 1 if you decline.
+  - Cancellation, including Ctrl+C, now exits 1 and prints `Operation cancelled by user`.
+  - Errors while starting up (for example an unknown `--profile` or invalid update settings) print one error line instead of a traceback.
+  - Credentials and tokens in URLs and exception text are redacted from console output and logs.
+  - Headless CI jobs that run `update.py` will now fail where they passed before.
+  - A failed or interrupted download no longer leaves an empty zip file in the system temporary directory, and a local source no longer creates one.
+  - The first run that installs this fix still runs the old code and exits as before. Later runs use the new exit status.
 
 ### Security
 - **Script: config.py v0.2.1** - Rejected `prefix`, `project_id`, and `stage_id` values that contain anything other than lowercase letters, digits, and dashes, or that start with a dash [Spec: 0-0-23-config-py-validate-prefix-and-project-id](.kiro/specs/0-0-23-config-py-validate-prefix-and-project-id/), addresses [#18](https://github.com/63Klabs/atlantis-sam-config-scripts/issues/18)

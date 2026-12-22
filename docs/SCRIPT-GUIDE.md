@@ -214,6 +214,21 @@ For usage info:
 ./cli/update.py -h
 ```
 
+### Exit status
+
+`update.py` exits with status 0 when the update was applied: the changes were pushed, there was nothing to commit, or you declined the push. It exits with status 1 on any failure or cancellation, including a failed download, a partial extraction, a failed `git pull`, `git commit`, or `git push`, and Ctrl+C. Headless jobs can check the status:
+
+```bash
+./cli/update.py --headless || echo "update.py failed"
+```
+
+If some files fail to extract, the update is not committed or pushed. Restore the target directories (by default `docs` and `cli`), then look for new untracked files the update added:
+
+```bash
+git checkout -- docs cli
+git status
+```
+
 ## report_pipelines_managed_arns_param.py
 
 Report the ARNs of the pipeline stacks deployed in CloudFormation, which can be useful for debugging or auditing purposes.

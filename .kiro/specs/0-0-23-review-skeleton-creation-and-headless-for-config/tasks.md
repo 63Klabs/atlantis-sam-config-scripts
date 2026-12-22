@@ -211,7 +211,7 @@ Make the `config.py` skeleton and headless input match the selected template's p
   - Ensure all tests pass, ask the user if questions arise
   - _Requirements: 6.1, 7.1, 7.10, 8.1 to 8.6_
 
-- [~] 13. Release verification and housekeeping (maintainer task)
+- [x] 13. Release verification and housekeeping (maintainer task)
   - **The agent does not create, update, or delete stacks, push commits, or close issues for these checks without the maintainer's go-ahead.**
   - **Skeleton (requirement 9.1):** in a sandbox account, run `./cli/config.py pipeline <prefix> <project_id> <stage_id> --skeleton` and select `template-pipeline.yml`. Confirm the skeleton's `parameter_overrides` keys match the template's parameters, in template order.
   - **Headless deploy (requirement 9.2):** run `./cli/config.py pipeline <prefix> <project_id> <stage_id> --headless --deploy` with that skeleton. Confirm it completes without a prompt, the change set is accepted, and the commit contains no change under `defaults/`.

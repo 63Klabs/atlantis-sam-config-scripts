@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 
-VERSION = "v0.2.0/2026-12-21"
+VERSION = "v0.2.1/2026-12-22"
 # Created by Chad Kluck with AI assistance from Amazon Q Developer
 
 import os
@@ -12,8 +12,10 @@ import click
 import argparse
 import subprocess
 import traceback
+import re
 
-from typing import Dict, Optional
+from enum import Enum
+from typing import Dict, List, Literal, Optional, Union
 from pathlib import Path
 
 from lib.aws_session import AWSSessionManager, TokenRetrievalError
@@ -21,6 +23,10 @@ from lib.logger import ScriptLogger, Log, ConsoleAndLog
 from lib.tools import Colorize
 from lib.atlantis import DefaultsLoader
 from lib.gitops import Git, REQUIRED_BRANCH
+
+# Second line of the error printed when a git command fails after the files were updated
+COMMIT_FAILED_TEXT = "The files were updated locally but not committed."
+PUSH_FAILED_TEXT = f"The update was committed locally but not pushed to {REQUIRED_BRANCH}."
 
 if sys.version_info[0] < 3:
     sys.stderr.write("Error: Python 3 is required\n")
@@ -38,6 +44,140 @@ TARGET_DIRS = ['docs', 'cli']
 DEFAULT_SRC = f"https://github.com/{DEFAULT_GITHUB_REPO}"
 DEFAULT_SRC_VER = "release:latest"
 SETTINGS_DIR = "defaults"
+
+
+class _UnsuccessfulOutcome(Enum):
+    """Base for git outcomes other than success.
+
+    Members are falsy so that ``True`` remains the only truthy result of
+    ``pull_changes()`` and ``push_changes()``.
+    """
+
+    def __bool__(self) -> bool:
+        return False
+
+
+class PullOutcome(_UnsuccessfulOutcome):
+    """Results of ``GitOperationsManager.pull_changes()`` other than a pull."""
+
+    DECLINED = "declined"   # the user answered NO
+    FAILED = "failed"       # git pull returned a non-zero status
+
+
+class PushOutcome(_UnsuccessfulOutcome):
+    """Results of ``GitOperationsManager.push_changes()`` other than a push."""
+
+    NO_CHANGES = "no_changes"        # git status --porcelain was empty
+    DECLINED = "declined"            # the user answered NO
+    COMMIT_FAILED = "commit_failed"  # git status, git add, or git commit failed
+    PUSH_FAILED = "push_failed"      # git push failed after a local commit
+
+
+REDACTED_TEXT = "***"
+
+# scheme://user:password@host -> scheme://***@host
+_URL_USERINFO_PATTERN = re.compile(r"(?P<scheme>\b[a-zA-Z][a-zA-Z0-9+.\-]*://)[^/\s@]+@")
+
+# ?X-Amz-Signature=..., &access_token=..., &api_key=... -> value replaced
+_SENSITIVE_QUERY_PATTERN = re.compile(
+    r"(?P<key>[?&][^=&\s]*(?:token|signature|secret|password|credential|auth|key)[^=&\s]*=)"
+    r"[^&\s'\"]+",
+    re.IGNORECASE,
+)
+
+# AWS access key IDs, GitHub tokens, and bearer tokens
+_TOKEN_PATTERN = re.compile(
+    r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"
+    r"|\bgh[pousr]_[A-Za-z0-9]{20,}\b"
+    r"|\bgithub_pat_[A-Za-z0-9_]{20,}\b"
+    r"|(?<=\bBearer )[A-Za-z0-9._~+/=\-]+",
+    re.IGNORECASE,
+)
+
+
+def _redact(text: str) -> str:
+    """Remove credentials, tokens, and credential-bearing URL parts from text.
+
+    Args:
+        text: A message, traceback, or argument list that may contain secrets.
+
+    Returns:
+        The text with URL user info, sensitive query parameter values, AWS
+        access key IDs, GitHub tokens, and bearer tokens replaced by
+        ``REDACTED_TEXT``. Text without such values is returned unchanged.
+
+    Example:
+        >>> _redact("Not Found for url: https://u:p@github.com/o/r.zip?token=abc")
+        'Not Found for url: https://***@github.com/o/r.zip?token=***'
+    """
+    text = _URL_USERINFO_PATTERN.sub(rf"\g<scheme>{REDACTED_TEXT}@", text)
+    text = _SENSITIVE_QUERY_PATTERN.sub(rf"\g<key>{REDACTED_TEXT}", text)
+    return _TOKEN_PATTERN.sub(REDACTED_TEXT, text)
+
+
+def _redacted_traceback() -> str:
+    """Return the current exception's traceback with secrets removed.
+
+    Returns:
+        The text of ``traceback.format_exc()`` after it passes through
+        ``_redact()``. Call it inside an ``except`` block.
+
+    Example:
+        >>> try:
+        ...     raise ValueError("bad url https://u:p@host/x")
+        ... except ValueError:
+        ...     "u:p" in _redacted_traceback()
+        False
+    """
+    return _redact(traceback.format_exc())
+
+
+def _remove_temp_zip(path: str) -> None:
+    """Remove a temporary zip that download_zip() will not return.
+
+    Logs the removal with ``Log.info``. A removal error is logged with
+    ``Log.warning`` and not raised, so it cannot replace the download's
+    own result or exception. Prints nothing to the console.
+
+    Args:
+        path: Path of the temporary zip file.
+    """
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        # Already gone, nothing left behind
+        return
+    except OSError as e:
+        Log.warning(f"Could not remove temporary zip file {path}: {_redact(str(e))}")
+        return
+    Log.info(f"Temporary zip file {path} removed after the download did not complete")
+
+
+def _get_extraction_failure_lines(failed_count: int, target_dirs: List[str], is_dryrun: bool) -> List[str]:
+    """Build the error lines for an extraction where some files failed.
+
+    Args:
+        failed_count: Number of zip members that failed to extract.
+        target_dirs: The configured target directories, in settings order.
+        is_dryrun: True when ``--dryrun`` is set. No files were written, so
+            no restore steps are given.
+
+    Returns:
+        List[str]: One line with the count, followed by two restore lines
+        unless ``is_dryrun`` is True.
+
+    Example:
+        >>> _get_extraction_failure_lines(2, ['docs', 'cli'], False)
+        ['Failed to extract 2 file(s) from the zip.',
+         'To restore the working tree, run: git checkout -- docs cli',
+         "Then run 'git status' to find new untracked files added by the update."]
+    """
+    lines = [f"Failed to extract {failed_count} file(s) from the zip."]
+    if not is_dryrun:
+        lines.append(f"To restore the working tree, run: git checkout -- {' '.join(target_dirs)}")
+        lines.append("Then run 'git status' to find new untracked files added by the update.")
+    return lines
+
 
 class UpdateManager:
 
@@ -188,8 +328,8 @@ class UpdateManager:
                         tag = self.get_latest_github_release(owner, repo)
                         ConsoleAndLog.info(f"Latest release tag: {tag}")
                     except Exception as e:
-                        ConsoleAndLog.error(f"Error getting latest release tag: {e}")
-                        Log.error(f"Error occurred at:\n{traceback.format_exc()}")
+                        ConsoleAndLog.error(f"Error getting latest release tag: {_redact(str(e))}")
+                        Log.error(f"Error occurred at:\n{_redacted_traceback()}")
                         return ""
                 else:
                     tag = ver.split(':')[1]
@@ -283,60 +423,111 @@ class UpdateManager:
             return response.json()['tag_name']
             
         except requests.exceptions.RequestException as e:
-            ConsoleAndLog.error(f"Failed to get latest release {str(e)}");
-            raise Exception(f"Failed to get latest release: {str(e)}")
+            ConsoleAndLog.error(f"Failed to get latest release {_redact(str(e))}");
+            raise Exception(f"Failed to get latest release: {_redact(str(e))}")
         
-    def download_zip(self) -> None:
-        # Create a temporary file with .zip extension
+    def download_zip(self) -> Union[str, bool]:
+        """Download the update zip, or locate the local zip, and return its path.
+
+        For a GitHub or S3 source the zip is written to a new temporary file.
+        For a local source the configured path is returned as is, and no
+        temporary file is created. The temporary file is removed when the
+        download fails or is interrupted, so a file exists only when its path
+        is returned.
+
+        Returns:
+            Union[str, bool]: The path of the zip when the download succeeded or
+            the local zip exists. ``False`` when the GitHub or S3 download failed;
+            the error is already printed and logged.
+
+        Raises:
+            click.UsageError: When a local source does not exist or is not a
+                ``.zip``, or when the source type is not GitHub, S3, or local.
+            KeyboardInterrupt: When the download is interrupted. The temporary
+                file is removed first.
+        """
         click.echo(Colorize.output_with_value("Downloading zip file from ", self.source))
         Log.info(f"Downloading zip file from {self.source}")
-        with tempfile.NamedTemporaryFile(suffix='.zip', delete=False) as temp_zip:
-            if self.src_type == "github":
-                try:
-                    response = requests.get(self.source)
-                    response.raise_for_status()
-                    temp_zip.write(response.content)
-                    return temp_zip.name
-                except Exception as e:
-                    click.echo(Colorize.error(f"Error downloading zip file: {str(e)}"))
-                    Log.error(f"Error downloading zip file: {str(e)}")
-                    Log.error(f"Error occurred at:\n{traceback.format_exc()}")
-                    return False
-                    
-            elif self.src_type == "s3":
-                try:
-                    # Get bucket and path from source
-                    t_source = self.source.split('?versionId=')
-                    ver = ver = t_source[1] if '?versionId=' in self.source else None
-                    bucket = t_source[0].split('/')[2]
-                    path = '/'.join(t_source[0].split('/')[3:])
 
-                    # Get the object from S3
-                    params = {
-                        'Bucket': bucket,
-                        'Key': path
-                    }
-                    if ver:
-                        params['VersionId'] = ver
-                        
-                    response = self.s3_client.get_object(**params)
-                    temp_zip.write(response['Body'].read())
-                    return temp_zip.name
-                except Exception as e:
-                    ConsoleAndLog.error(f"Error downloading zip file: {str(e)}")
-                    Log.error(f"Error occurred at:\n{traceback.format_exc()}")
-                    return False
-            elif self.src_type == "local":
-                # if local path exists and ends with zip then return source
-                if os.path.exists(self.source) and self.source.endswith('.zip'):
-                    return self.source
-                else:
-                    raise click.UsageError(f"Invalid local path: {self.source}")
-            else:
-                raise click.UsageError(f"Invalid source/ver combo: {self.src_ver} from {self.source}")
+        # Local and invalid sources are handled before any temporary file exists
+        if self.src_type == "local":
+            # if local path exists and ends with zip then return source
+            if os.path.exists(self.source) and self.source.endswith('.zip'):
+                return self.source
+            raise click.UsageError(f"Invalid local path: {self.source}")
+
+        if self.src_type not in ("github", "s3"):
+            raise click.UsageError(f"Invalid source/ver combo: {self.src_ver} from {self.source}")
+
+        # Create a temporary file with .zip extension for the download
+        temp_zip = tempfile.NamedTemporaryFile(suffix='.zip', delete=False)
+        temp_path = temp_zip.name
+        try:
+            # Leaving the with block closes the file before any removal
+            with temp_zip:
+                if self.src_type == "github":
+                    try:
+                        response = requests.get(self.source)
+                        response.raise_for_status()
+                        temp_zip.write(response.content)
+                        return temp_path
+                    except Exception as e:
+                        click.echo(Colorize.error(f"Error downloading zip file: {_redact(str(e))}"))
+                        Log.error(f"Error downloading zip file: {_redact(str(e))}")
+                        Log.error(f"Error occurred at:\n{_redacted_traceback()}")
+
+                else:  # s3
+                    try:
+                        # Get bucket and path from source
+                        t_source = self.source.split('?versionId=')
+                        ver = t_source[1] if '?versionId=' in self.source else None
+                        bucket = t_source[0].split('/')[2]
+                        path = '/'.join(t_source[0].split('/')[3:])
+
+                        # Get the object from S3
+                        params = {
+                            'Bucket': bucket,
+                            'Key': path
+                        }
+                        if ver:
+                            params['VersionId'] = ver
+
+                        response = self.s3_client.get_object(**params)
+                        temp_zip.write(response['Body'].read())
+                        return temp_path
+                    except Exception as e:
+                        ConsoleAndLog.error(f"Error downloading zip file: {_redact(str(e))}")
+                        Log.error(f"Error occurred at:\n{_redacted_traceback()}")
+        except BaseException:
+            # Interrupted (for example KeyboardInterrupt): clean up, keep the exception
+            _remove_temp_zip(temp_path)
+            raise
+
+        # Handled download failure: the error is already printed and logged
+        _remove_temp_zip(temp_path)
+        return False
 
     def update_from_zip(self, zip_location: str ) -> bool:
-        """Update specified directories from zip file that was downloaded to temp"""
+        """Update the target directories from a zip file.
+
+        Extracts every allowed file under the configured target directories.
+        With ``--dryrun`` nothing is written. A member that fails (for example
+        a path traversal attempt) is reported and counted, and extraction
+        continues with the remaining members. Files skipped by extension are
+        not counted as failures.
+
+        Args:
+            zip_location: Path of the zip file to read.
+
+        Returns:
+            bool: ``True`` when every target member was extracted or, with
+            ``--dryrun``, would be. ``False`` when the zip cannot be read or any
+            member failed; the errors are already printed and logged.
+
+        Note:
+            This method raises nothing. Errors are caught and reported.
+        """
+        failed_count = 0
         click.echo(Colorize.output_with_value("Updating from zip file:", zip_location))
         Log.info(f"Updating from zip file: {zip_location}")
         try:
@@ -416,14 +607,20 @@ class UpdateManager:
                                     ConsoleAndLog.info(f"Would extract {shortened_path} to {dest_shortend_path} (DRYRUN)")
 
                             except Exception as e:
-                                ConsoleAndLog.error(f"Failed to extract {file_info.filename}: {str(e)}")
-                                Log.error(f"Error occurred at:\n{traceback.format_exc()}")
+                                ConsoleAndLog.error(f"Failed to extract {file_info.filename}: {_redact(str(e))}")
+                                Log.error(f"Error occurred at:\n{_redacted_traceback()}")
+                                failed_count += 1
                             
         except Exception as e:
-            ConsoleAndLog.error(f"Error updating from zip: {str(e)}")
-            Log.error(f"Error occurred at:\n{traceback.format_exc()}")
+            ConsoleAndLog.error(f"Error updating from zip: {_redact(str(e))}")
+            Log.error(f"Error occurred at:\n{_redacted_traceback()}")
             return False
-        
+
+        if failed_count > 0:
+            for line in _get_extraction_failure_lines(failed_count, self.target_dirs, self.dryrun):
+                ConsoleAndLog.error(line)
+            return False
+
         return True
     
     def is_allowed_file(self, filename: str) -> bool:
@@ -461,9 +658,19 @@ class GitOperationsManager:
         choice = Colorize.prompt("Type 'UPDATE' to continue", "", str, False)
         return choice == "UPDATE"
 
-    def pull_changes(self) -> bool:
-        """Pull latest changes from remote"""
+    def pull_changes(self) -> Union[Literal[True], PullOutcome]:
+        """Ask whether to pull, then run git pull in the repository root.
 
+        Headless mode pulls without asking.
+
+        Returns:
+            ``True`` when git pull succeeded. ``PullOutcome.DECLINED`` when the
+            user answered NO. ``PullOutcome.FAILED`` when git pull returned a
+            non-zero status; the error is already printed and logged.
+
+        Raises:
+            click.Abort: When the user presses Ctrl+C or ends input at the prompt.
+        """
         try:
             # prompt until choice is either YES or NO
             choice = "YES" if self.headless else ""
@@ -471,7 +678,6 @@ class GitOperationsManager:
                 choice = Colorize.prompt("Would you like to pull latest changes from this repository before updating? (YES/NO)", "YES", str)
                 if choice not in ['YES', 'NO']:
                     click.echo(Colorize.error("Please enter 'YES' or 'NO'"))
-
             if choice.strip().upper() == 'YES':
                 ConsoleAndLog.info("Pulling latest changes...")
                 subprocess.run(
@@ -480,16 +686,49 @@ class GitOperationsManager:
                     cwd=Git.get_repo_root()
                 )
                 return True
-            return False
+            return PullOutcome.DECLINED
         except subprocess.CalledProcessError as e:
-            click.echo(Colorize.error(f"Failed to pull changes: {str(e)}"))
-            Log.error(f"Failed to pull changes: {str(e)}")
-            Log.error(f"Error occurred at:\n{traceback.format_exc()}")
-            return False
+            click.echo(Colorize.error(f"Failed to pull changes: {_redact(str(e))}"))
+            Log.error(f"Failed to pull changes: {_redact(str(e))}")
+            Log.error(f"Error occurred at:\n{_redacted_traceback()}")
+            return PullOutcome.FAILED
 
-    def push_changes(self) -> bool:
-        """Push changes to remote repository after user confirmation"""
-        
+    @staticmethod
+    def _report_git_failure(summary: str, consequence: str, error: subprocess.CalledProcessError) -> None:
+        """Print and log a failed git command and what it left behind.
+
+        Args:
+            summary: First line, for example "Failed to push changes".
+            consequence: Second line, saying what stayed local.
+            error: The failed command's exception.
+
+        Example:
+            >>> GitOperationsManager._report_git_failure(
+            ...     "Failed to push changes", PUSH_FAILED_TEXT, error)
+        """
+        message = f"{summary}: {_redact(str(error))}"
+        click.echo(Colorize.error(message))
+        click.echo(Colorize.error(consequence))
+        Log.error(message)
+        Log.error(consequence)
+        Log.error(f"Error occurred at:\n{_redacted_traceback()}")
+
+    def push_changes(self) -> Union[Literal[True], PushOutcome]:
+        """Show the changes, ask whether to commit and push, then commit and push to main.
+
+        Headless mode commits with the default message and pushes without asking.
+
+        Returns:
+            ``True`` when the changes were committed and pushed.
+            ``PushOutcome.NO_CHANGES`` when git status reports nothing to commit.
+            ``PushOutcome.DECLINED`` when the user answered NO.
+            ``PushOutcome.COMMIT_FAILED`` when git status, git add, or git commit
+            failed. ``PushOutcome.PUSH_FAILED`` when git push failed after the
+            commit. Failures are already printed and logged.
+
+        Raises:
+            click.Abort: When the user presses Ctrl+C or ends input at a prompt.
+        """
         try:
             # Check if there are any changes to commit
             status = subprocess.run(
@@ -499,99 +738,115 @@ class GitOperationsManager:
                 text=True,
                 cwd=Git.get_repo_root()
             )
-            
-            if not status.stdout.strip():
-                ConsoleAndLog.info("No changes to commit")
-                return False
-
-            # Parse status output
-            modified_files = []
-            deleted_files = []
-            new_files = []
-            
-            for line in status.stdout.splitlines():
-                if len(line) >= 2:
-                    status_code = line[:2]
-                    file_path = line[3:]
-                    
-                    if status_code == ' M' or status_code == 'M ':
-                        modified_files.append(file_path)
-                    elif status_code == ' D' or status_code == 'D ':
-                        deleted_files.append(file_path)
-                    elif status_code == '??':
-                        new_files.append(file_path)
-
-            # Show organized status to user
-            click.echo(Colorize.output_bold("\nChanges to be committed:"))
-            
-            if modified_files:
-                click.echo(Colorize.output_bold("\nModified files:"))
-                for file in modified_files:
-                    click.echo(Colorize.output_with_value("  ", file))
-                    
-            if deleted_files:
-                click.echo(Colorize.output_bold("\nDeleted files:"))
-                for file in deleted_files:
-                    click.echo(Colorize.output_with_value("  ", file))
-                    
-            if new_files:
-                click.echo(Colorize.output_bold("\nNew files:"))
-                for file in new_files:
-                    click.echo(Colorize.output_with_value("  ", file))
-
-            print()
-            
-            # Prompt until choice is either YES or NO
-            choice = "YES" if self.headless else ""
-            while choice not in ['YES', 'NO']:
-                choice = Colorize.prompt("Would you like to commit and push these changes? (YES/NO)", "YES", str)
-                if choice not in ['YES', 'NO']:
-                    click.echo(Colorize.error("Please enter 'YES' or 'NO'"))
-
-            if choice.strip() == 'YES':
-                default_commit_msg = "chore: Updated cli with latest release"
-                commit_msg = default_commit_msg if self.headless else ""
-                # Get commit message from user
-                while commit_msg == "":
-                    commit_msg = Colorize.prompt("Enter commit message", default_commit_msg, str)
-                    if not commit_msg.strip():
-                        click.echo(Colorize.error("Commit message cannot be empty"))
-
-                ConsoleAndLog.info("Committing changes...")
-                subprocess.run(
-                    ["git", "add", "."],
-                    check=True,
-                    cwd=Git.get_repo_root()
-                )
-                subprocess.run(
-                    ["git", "commit", "-m", commit_msg],
-                    check=True,
-                    cwd=Git.get_repo_root()
-                )
-
-                ConsoleAndLog.info("Pushing changes...")
-                subprocess.run(
-                    ["git", "push", "origin", REQUIRED_BRANCH],
-                    check=True,
-                    cwd=Git.get_repo_root()
-                )
-                
-                click.echo(Colorize.success("Changes successfully pushed to repository"))
-                return True
-            
-            ConsoleAndLog.info("Push cancelled by user")
-            return False
-
         except subprocess.CalledProcessError as e:
-            click.echo(Colorize.error(f"Failed to push changes: {str(e)}"))
-            Log.error(f"Failed to push changes: {str(e)}")
-            Log.error(f"Error occurred at:\n{traceback.format_exc()}")
-            return False
+            self._report_git_failure("Failed to commit changes", COMMIT_FAILED_TEXT, e)
+            return PushOutcome.COMMIT_FAILED
+
+        if not status.stdout.strip():
+            ConsoleAndLog.info("No changes to commit")
+            return PushOutcome.NO_CHANGES
+
+        # Parse status output
+        modified_files = []
+        deleted_files = []
+        new_files = []
+
+        for line in status.stdout.splitlines():
+            if len(line) >= 2:
+                status_code = line[:2]
+                file_path = line[3:]
+
+                if status_code == ' M' or status_code == 'M ':
+                    modified_files.append(file_path)
+                elif status_code == ' D' or status_code == 'D ':
+                    deleted_files.append(file_path)
+                elif status_code == '??':
+                    new_files.append(file_path)
+
+        # Show organized status to user
+        click.echo(Colorize.output_bold("\nChanges to be committed:"))
+
+        if modified_files:
+            click.echo(Colorize.output_bold("\nModified files:"))
+            for file in modified_files:
+                click.echo(Colorize.output_with_value("  ", file))
+
+        if deleted_files:
+            click.echo(Colorize.output_bold("\nDeleted files:"))
+            for file in deleted_files:
+                click.echo(Colorize.output_with_value("  ", file))
+
+        if new_files:
+            click.echo(Colorize.output_bold("\nNew files:"))
+            for file in new_files:
+                click.echo(Colorize.output_with_value("  ", file))
+
+        print()
+
+        # Prompt until choice is either YES or NO
+        choice = "YES" if self.headless else ""
+        while choice not in ['YES', 'NO']:
+            choice = Colorize.prompt("Would you like to commit and push these changes? (YES/NO)", "YES", str)
+            if choice not in ['YES', 'NO']:
+                click.echo(Colorize.error("Please enter 'YES' or 'NO'"))
+
+        if choice.strip() != 'YES':
+            ConsoleAndLog.info("Push cancelled by user")
+            return PushOutcome.DECLINED
+
+        default_commit_msg = "chore: Updated cli with latest release"
+        commit_msg = default_commit_msg if self.headless else ""
+        # Get commit message from user
+        while commit_msg == "":
+            commit_msg = Colorize.prompt("Enter commit message", default_commit_msg, str)
+            if not commit_msg.strip():
+                click.echo(Colorize.error("Commit message cannot be empty"))
+
+        try:
+            ConsoleAndLog.info("Committing changes...")
+            subprocess.run(
+                ["git", "add", "."],
+                check=True,
+                cwd=Git.get_repo_root()
+            )
+            subprocess.run(
+                ["git", "commit", "-m", commit_msg],
+                check=True,
+                cwd=Git.get_repo_root()
+            )
+        except subprocess.CalledProcessError as e:
+            self._report_git_failure("Failed to commit changes", COMMIT_FAILED_TEXT, e)
+            return PushOutcome.COMMIT_FAILED
+
+        try:
+            ConsoleAndLog.info("Pushing changes...")
+            subprocess.run(
+                ["git", "push", "origin", REQUIRED_BRANCH],
+                check=True,
+                cwd=Git.get_repo_root()
+            )
+        except subprocess.CalledProcessError as e:
+            self._report_git_failure("Failed to push changes", PUSH_FAILED_TEXT, e)
+            return PushOutcome.PUSH_FAILED
+
+        click.echo(Colorize.success("Changes successfully pushed to repository"))
+        return True
 
     def final_confirm_update(self) -> bool:
         """
         Prompt user for final confirmation before proceeding with update.
-        Returns True if user confirms, False otherwise.
+
+        Headless mode confirms without asking.
+
+        Returns:
+            bool: True if the user confirmed (or headless mode is on). False
+            if the user typed CANCEL, or if an unexpected error occurred while
+            prompting (the error is already printed and logged).
+
+        Raises:
+            KeyboardInterrupt: When the user presses Ctrl+C at the prompt.
+            click.Abort: When the user presses Ctrl+C or ends input at a
+                ``click`` prompt.
         """
 
         if self.headless:
@@ -618,10 +873,13 @@ class GitOperationsManager:
             click.echo(Colorize.warning("Update cancelled."))
             return False
                 
+        except (KeyboardInterrupt, click.Abort):
+            raise
         except Exception as e:
-            click.echo(Colorize.error(f"Error during confirmation prompt: {str(e)}"))
-            Log.error(f"Error during confirmation prompt: {str(e)}")
-            Log.error(f"Error occurred at:\n{traceback.format_exc()}")
+            message = _redact(str(e))
+            click.echo(Colorize.error(f"Error during confirmation prompt: {message}"))
+            Log.error(f"Error during confirmation prompt: {message}")
+            Log.error(f"Error occurred at:\n{_redacted_traceback()}")
             return False
 
 
@@ -741,6 +999,15 @@ The update script will automatically extract files from the "<repository-name>-m
 
 ALL OTHER ZIPS (s3 and locally downloaded) MUST have all files in the base directory of the zip file.
 
+-----------------
+Exit Status:
+
+    0  The update was applied: pushed, nothing to commit, or push declined.
+    1  Any failure or cancellation, including a failed download, a partial
+       extraction, a failed git pull, git commit, or git push, and Ctrl+C.
+       After a failed or partial extraction, restore the target directories
+       with 'git checkout -- <target_dirs>' and check 'git status'.
+
     Run this script from the 'main' branch of your SAM config repository. It stops on any other branch.
 """
 
@@ -779,20 +1046,36 @@ def parse_args() -> argparse.Namespace:
         
     return args
 
-def main():
+def main() -> int:
+    """Run the update and return the process exit status.
+
+    Parses arguments, stops on a branch other than main, then confirms,
+    pulls, downloads, extracts, commits, and pushes.
+
+    Returns:
+        int: 0 when the update was applied (pushed, nothing to commit, or
+        push declined). 1 on any failure or cancellation.
+
+    Raises:
+        SystemExit: From ``parse_args()`` for ``-h`` or invalid arguments, and
+            from ``Git.exit_if_not_on_required_branch()`` with status 1 when
+            the branch check fails. Other code's ``SystemExit`` propagates
+            unchanged.
+    """
 
     args = parse_args()
     Git.exit_if_not_on_required_branch(headless=args.headless)
-    success = False
+    is_updated = False
     zip_loc = None
-    git_manager = GitOperationsManager(args.headless)
-    update_manager = UpdateManager(
-        args.profile, args.dryrun,
-        args.no_browser
-    )
 
     try:
-        Log.info(f"{sys.argv}")
+        git_manager = GitOperationsManager(args.headless)
+        update_manager = UpdateManager(
+            args.profile, args.dryrun,
+            args.no_browser
+        )
+
+        Log.info(_redact(f"{sys.argv}"))
         Log.info(f"Version: {VERSION}")
         
         print()
@@ -804,58 +1087,94 @@ def main():
         # Get confirmation to proceed
         if not git_manager.confirm_update():
             ConsoleAndLog.info("Update cancelled by user.")
-            return False
+            return 1
 
         # Pull changes if requested
-        git_manager.pull_changes()
+        pull_result = git_manager.pull_changes()
+        if pull_result is PullOutcome.FAILED:
+            if args.headless:
+                return 1
+            if not click.confirm("Continue despite git pull failure?", default=False):
+                Log.info("Update stopped: user chose not to continue after the git pull failure")
+                return 1
+            Log.info("User chose to continue despite the git pull failure")
 
         # Perform Update
         try:
 
             zip_loc = update_manager.download_zip()
+            if zip_loc is False:
+                click.echo(Colorize.error("Update failed!"))
+                Log.error("Update failed!")
+                return 1
 
             # After downloading the zip file but before updating
-            if git_manager.final_confirm_update():
-                success = update_manager.update_from_zip(zip_loc)
-            else:
-                return False
+            if not git_manager.final_confirm_update():
+                return 1
+
+            is_updated = update_manager.update_from_zip(zip_loc)
+        except (KeyboardInterrupt, click.Abort):
+            raise
         except TokenRetrievalError as e:
-            click.echo(Colorize.error(f"AWS authentication error: {str(e)}"))
-            Log.error(f"AWS authentication error: {str(e)}")
-            Log.error(f"Error occurred at:\n{traceback.format_exc()}")
-            sys.exit(1)
+            message = _redact(str(e))
+            click.echo(Colorize.error(f"AWS authentication error: {message}"))
+            Log.error(f"AWS authentication error: {message}")
+            Log.error(f"Error occurred at:\n{_redacted_traceback()}")
+            return 1
         except Exception as e:
-            click.echo(Colorize.error(f"Error initializing update manager: {str(e)}"))
-            Log.error(f"Error initializing update manager: {str(e)}")
-            Log.error(f"Error occurred at:\n{traceback.format_exc()}")
-            sys.exit(1)
+            message = _redact(str(e))
+            click.echo(Colorize.error(f"Error initializing update manager: {message}"))
+            Log.error(f"Error initializing update manager: {message}")
+            Log.error(f"Error occurred at:\n{_redacted_traceback()}")
+            return 1
         finally:
             if zip_loc and os.path.exists(zip_loc):
                 os.remove(zip_loc)
                 click.echo(Colorize.output_with_value("Temporary zip file removed:", zip_loc))
                 Log.info(f"Temporary zip file {zip_loc} removed")
 
-        if success:
-            click.echo(Colorize.success("\nUpdate completed successfully!"))
-            Log.info("Update completed successfully!")
-            
-            if git_manager.push_changes():
-                Log.info("Changes pushed to repository")
-            else:
-                click.echo(Colorize.warning("No changes pushed to repository."))
-                Log.info("No changes pushed to repository")
-        else:
+        if not is_updated:
             click.echo(Colorize.error("Update failed!"))
             Log.error("Update failed!")
+            return 1
 
+        click.echo(Colorize.success("\nUpdate completed successfully!"))
+        Log.info("Update completed successfully!")
+
+        push_result = git_manager.push_changes()
+        if push_result is True:
+            Log.info("Changes pushed to repository")
+            return 0
+        if push_result in (PushOutcome.NO_CHANGES, PushOutcome.DECLINED):
+            click.echo(Colorize.warning("No changes pushed to repository."))
+            Log.info("No changes pushed to repository")
+            return 0
+        return 1
+
+    except (KeyboardInterrupt, click.Abort):
+        click.echo(Colorize.error("Operation cancelled by user"))
+        Log.info("Operation cancelled by user")
+        return 1
+    except TokenRetrievalError as e:
+        message = _redact(str(e))
+        click.echo(Colorize.error(f"AWS authentication error: {message}"))
+        Log.error(f"AWS authentication error: {message}")
+        Log.error(f"Error occurred at:\n{_redacted_traceback()}")
+        return 1
+    except click.UsageError as e:
+        message = _redact(e.format_message())
+        click.echo(Colorize.error(f"Error: {message}"))
+        Log.error(f"Error: {message}")
+        Log.error(f"Error occurred at:\n{_redacted_traceback()}")
+        return 1
     except Exception as e:
-        click.echo(Colorize.error(f"Unexpected error: {str(e)}"))
-        Log.error(f"Unexpected error: {str(e)}")
-        Log.error(f"Error occurred at:\n{traceback.format_exc()}")
-        sys.exit(1)
+        message = _redact(str(e))
+        click.echo(Colorize.error(f"Unexpected error: {message}"))
+        Log.error(f"Unexpected error: {message}")
+        Log.error(f"Error occurred at:\n{_redacted_traceback()}")
+        return 1
     finally:
         print()
-        return success
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())
