@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 
-VERSION = "v0.1.0/2025-02-28"
+VERSION = "v0.1.1/2026-12-22"
 # Developed by Chad Kluck with AI assistance from Amazon Q Developer
 
 """
 Logger functions for command line cli.
+
+Logs are written to <repository root>/cli/logs/script-<name>.log by default,
+regardless of the current directory. The repository root is the parent of the
+cli/ directory that contains this file.
 
 Usage Example:
 
@@ -25,7 +29,15 @@ except Exception as e:
 import logging
 import sys
 from pathlib import Path
-from typing import Optional, Callable
+from typing import Optional, Callable, Union
+
+# The repository root is the parent of the cli/ directory that holds this file
+# (<root>/cli/lib/logger.py). This is the same anchor as Git.get_repo_root(),
+# duplicated here because gitops.py imports Log from this module, so importing
+# Git here would be circular. tests/test_logger_log_dir.py checks that the two
+# stay equal.
+REPO_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_LOG_DIR = REPO_ROOT / "cli" / "logs"
 
 class ScriptLogger:
     _instance = None
@@ -35,18 +47,46 @@ class ScriptLogger:
         raise RuntimeError("Use ScriptLogger.setup() or ScriptLogger.get_logger()")
     
     @classmethod
-    def setup(cls, script_name: str, log_dir: str = "cli/logs") -> logging.Logger:
-        """Initialize the logger for a specific script
-        
+    def setup(cls, script_name: str, log_dir: Optional[Union[str, Path]] = None) -> logging.Logger:
+        """Initialize the logger for a specific script.
+
+        The first call in a process creates the log directory, adds the file and
+        console handlers, and fixes the log path. Later calls return the same
+        logger and ignore their arguments. The directory never depends on the
+        current working directory.
+
         Args:
-            script_name: Name of the script (e.g., 'deploy', 'build')
-            log_dir: Directory where log files should be stored
-        
+            script_name (str): Name of the script (e.g., 'deploy', 'build'). The log
+                file is named script-<script_name>.log.
+            log_dir (str | Path, optional): Directory for the log file.
+                None uses DEFAULT_LOG_DIR (<repository root>/cli/logs).
+                An absolute path is used as given.
+                A relative path is joined to the repository root (REPO_ROOT), not
+                to the current directory. ~ and environment variables are not
+                expanded. Defaults to None.
+
         Returns:
-            logging.Logger: Configured logger instance
+            logging.Logger: The configured logger instance.
+
+        Raises:
+            OSError: If the log directory cannot be created, for example
+                PermissionError on a read-only checkout, or FileExistsError when
+                a file exists at that path.
+
+        Example:
+            First call in a process, from any current directory:
+
+            >>> logger = ScriptLogger.setup('deploy')
+            >>> logger.handlers[0].baseFilename == str(DEFAULT_LOG_DIR / 'script-deploy.log')
+            True
         """
         if cls._instance is None:
-            log_path = Path(log_dir)
+            if log_dir is None:
+                log_path = DEFAULT_LOG_DIR
+            else:
+                log_path = Path(log_dir)
+                if not log_path.is_absolute():
+                    log_path = REPO_ROOT / log_path
             log_path.mkdir(parents=True, exist_ok=True)
             
             logger = logging.getLogger(script_name)

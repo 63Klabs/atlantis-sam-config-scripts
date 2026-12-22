@@ -55,6 +55,7 @@ To update your local cli scripts from GitHub repository:
 - **Script: report_pipelines_managed_arns_param.py v0.1.0** - Stopped the script with exit status 1 unless the SAM config repository has `main` checked out [Spec: 0-0-23-ensure-scripts-are-running-on-the-main-branch](.kiro/specs/0-0-23-ensure-scripts-are-running-on-the-main-branch/), addresses [#13](https://github.com/63Klabs/atlantis-sam-config-scripts/issues/13)
   - A detached HEAD, a directory that is not a git repository, and a missing git installation also stop the script. The check runs right after the arguments are read, before any AWS login.
 - **defaults/pipeline/sample.defaults.json** - Removed the obsolete `DeployBucket` parameter override [Spec: 0-0-23-review-skeleton-creation-and-headless-for-config](.kiro/specs/0-0-23-review-skeleton-creation-and-headless-for-config/), addresses [#6](https://github.com/63Klabs/atlantis-sam-config-scripts/issues/6) (This will only affect new installs, not updates from the update.py script)
+- **.gitignore** - Widened the log directory pattern from `cli/logs` to `**/cli/logs/`, so stray `cli/logs/` directories anywhere in the repository are ignored [Spec: 0-0-23-lib-logger-py-log-directory-is-relative-to-the](.kiro/specs/0-0-23-lib-logger-py-log-directory-is-relative-to-the/), addresses [#26](https://github.com/63Klabs/atlantis-sam-config-scripts/issues/26) (This will only affect new installs, not updates from the update.py script)
 
 ### Removed
 - **Script: config.py v0.3.0** - Stopped saving values to `defaults/` in every mode [Spec: 0-0-23-review-skeleton-creation-and-headless-for-config](.kiro/specs/0-0-23-review-skeleton-creation-and-headless-for-config/), addresses [#6](https://github.com/63Klabs/atlantis-sam-config-scripts/issues/6)
@@ -82,6 +83,26 @@ To update your local cli scripts from GitHub repository:
   - Headless CI jobs that run `update.py` will now fail where they passed before.
   - A failed or interrupted download no longer leaves an empty zip file in the system temporary directory, and a local source no longer creates one.
   - The first run that installs this fix still runs the old code and exits as before. Later runs use the new exit status.
+- **Library: logger.py v0.1.1** - Fixed log files being written relative to the current directory [Spec: 0-0-23-lib-logger-py-log-directory-is-relative-to-the](.kiro/specs/0-0-23-lib-logger-py-log-directory-is-relative-to-the/), addresses [#26](https://github.com/63Klabs/atlantis-sam-config-scripts/issues/26)
+  - Logs from `config.py`, `create_repo.py`, `delete.py`, `deploy.py`, `import.py`, `report_pipelines_managed_arns_param.py`, and `update.py` now always go to `<repository root>/cli/logs/`, regardless of the current directory. Running a script from `cli/` or any other directory no longer creates a `cli/logs/` directory there.
+  - A relative `log_dir` passed to `ScriptLogger.setup()` now resolves against the repository root instead of the current directory. An absolute `log_dir` is used as given.
+  - The first `update.py` run that installs this fix still runs the old code and writes its log relative to the current directory. Later runs use the new location.
+  - **Action for admins of installs where scripts were run from a directory other than the repository root, and of new installs from the v0.0.19 to v0.0.22 release zips:** remove the stray log directories (for example `cli/cli/logs/`) and widen the `.gitignore` pattern. `update.py` does not update `.gitignore`.
+
+    ```bash
+    # Run at the root of your SAM config repository, on main
+    # List stray log directories (the real cli/logs is skipped)
+    find . -path ./cli/logs -prune -o -type d -path '*/cli/logs' -print
+    # List stray log files tracked by git
+    git ls-files -- '*/cli/logs/*'
+    # For each tracked directory listed, stop tracking it (example: cli/cli/logs)
+    git rm -r --cached cli/cli/logs
+    # Delete each stray directory listed by find
+    rm -r cli/cli/logs
+    # In the root .gitignore, replace the line cli/logs with **/cli/logs/
+    git add .gitignore
+    git commit -m "Remove stray log directories and ignore **/cli/logs/"
+    ```
 
 ### Security
 - **Script: config.py v0.2.1** - Rejected `prefix`, `project_id`, and `stage_id` values that contain anything other than lowercase letters, digits, and dashes, or that start with a dash [Spec: 0-0-23-config-py-validate-prefix-and-project-id](.kiro/specs/0-0-23-config-py-validate-prefix-and-project-id/), addresses [#18](https://github.com/63Klabs/atlantis-sam-config-scripts/issues/18)
