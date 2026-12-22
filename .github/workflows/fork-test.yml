@@ -1,0 +1,13 @@
+name: Fork tests
+on: push
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r cli/requirements.txt -r cli/requirements-test.txt
+      - run: python -m pytest tests/test_update_from_zip.py -v
+      - run: python -m pytest tests cli/lib -q
