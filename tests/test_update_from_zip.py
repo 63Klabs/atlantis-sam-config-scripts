@@ -162,3 +162,24 @@ class TestUpdateFromZip:
         errors = _error_lines(console)
         assert any(line.startswith('Error updating from zip:') for line in errors)
         assert not any('Failed to extract' in line for line in errors)
+
+    def test_dryrun_creates_no_directories(self, tmp_path, console):
+        zip_path = _make_zip(tmp_path, ['cli/newdir/a.py'])
+        manager = _make_manager(['cli'], dryrun=True)
+
+        assert manager.update_from_zip(zip_path) is True
+        assert not (tmp_path / 'cli').exists()
+
+    def test_skipped_extension_creates_no_directories(self, tmp_path, console):
+        zip_path = _make_zip(tmp_path, ['cli/newdir/image.png'])
+        manager = _make_manager(['cli'])
+
+        assert manager.update_from_zip(zip_path) is True
+        assert not (tmp_path / 'cli').exists()
+
+    def test_directory_entry_creates_no_directories(self, tmp_path, console):
+        zip_path = _make_zip(tmp_path, ['cli/newdir/'])
+        manager = _make_manager(['cli'])
+
+        assert manager.update_from_zip(zip_path) is True
+        assert not (tmp_path / 'cli').exists()

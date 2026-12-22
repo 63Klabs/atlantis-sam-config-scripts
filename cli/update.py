@@ -585,7 +585,7 @@ class UpdateManager:
                                     raise ValueError("Attempted path traversal in zip file")
                                 
                                 # Create parent directories if they don't exist
-                                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                                if not self.dryrun and self.is_allowed_file(file_info.filename): os.makedirs(os.path.dirname(dest), exist_ok=True)
 
                                 shortened_path = str(Path(*Path(file_info.filename).parts[-2:]))
                                 dest_shortend_path = str(Path(*Path(dest).parts[-2:]))
