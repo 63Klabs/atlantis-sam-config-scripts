@@ -209,7 +209,6 @@ def _run_headless(skeleton, parameters, args=None, validation_failures=None,
             ConfigManager, 'build_config_headless',
             return_value={'deployments': {'dev': {'deploy': {'parameters': {}}}}}))
         mock_save = stack.enter_context(patch.object(ConfigManager, 'save_config'))
-        stack.enter_context(patch('config._headless_auto_save_defaults'))
         for target, replacement in (extra_patches or {}).items():
             stack.enter_context(patch(target, replacement))
 

@@ -170,8 +170,7 @@ class TestFullRoundTrip:
                                                             'deployments': {'dev': {'deploy': {'parameters': {'parameter_overrides': {'Prefix': 'newprefix'}}}}}
                                                         }) as mock_build:
                                                             with patch.object(ConfigManager, 'save_config', side_effect=capture_save_config) as mock_save:
-                                                                with patch('config._headless_auto_save_defaults'):
-                                                                    run_headless_mode(args)
+                                                                run_headless_mode(args)
 
             # Verify save_config was called
             mock_save.assert_called_once()
@@ -231,8 +230,7 @@ class TestFullRoundTrip:
                                                             'deployments': {'dev': {'deploy': {'parameters': {}}}}
                                                         }) as mock_build:
                                                             with patch.object(ConfigManager, 'save_config'):
-                                                                with patch('config._headless_auto_save_defaults'):
-                                                                    run_headless_mode(args)
+                                                                run_headless_mode(args)
 
             # Verify the modified DeployEnvironment was passed to build_config_headless
             build_call_args = mock_build.call_args
@@ -298,8 +296,7 @@ class TestSkeletonFileDeletion:
                                                             'deployments': {'dev': {'deploy': {'parameters': {}}}}
                                                         }):
                                                             with patch.object(ConfigManager, 'save_config'):
-                                                                with patch('config._headless_auto_save_defaults'):
-                                                                    run_headless_mode(args)
+                                                                run_headless_mode(args)
 
             # Verify the skeleton file was deleted
             assert not tmp_path.exists(), (
@@ -411,8 +408,7 @@ class TestModifiedValuePropagation:
                                                             'deployments': {'dev': {'deploy': {'parameters': {'parameter_overrides': {'Prefix': 'newprefix'}}}}}
                                                         }) as mock_build:
                                                             with patch.object(ConfigManager, 'save_config') as mock_save:
-                                                                with patch('config._headless_auto_save_defaults'):
-                                                                    run_headless_mode(args)
+                                                                run_headless_mode(args)
 
             # Verify build_config_headless was called with modified Prefix
             mock_build.assert_called_once()
@@ -470,8 +466,7 @@ class TestModifiedValuePropagation:
                                                             'deployments': {'dev': {'deploy': {'parameters': {}}}}
                                                         }) as mock_build:
                                                             with patch.object(ConfigManager, 'save_config'):
-                                                                with patch('config._headless_auto_save_defaults'):
-                                                                    run_headless_mode(args)
+                                                                run_headless_mode(args)
 
             # Verify tags were passed to build_config_headless
             mock_build.assert_called_once()
@@ -531,8 +526,7 @@ class TestModifiedValuePropagation:
                                                             'deployments': {'dev': {'deploy': {'parameters': {}}}}
                                                         }) as mock_build:
                                                             with patch.object(ConfigManager, 'save_config'):
-                                                                with patch('config._headless_auto_save_defaults'):
-                                                                    run_headless_mode(args)
+                                                                run_headless_mode(args)
 
             # Verify atlantis_params passed to build_config_headless has the new bucket
             mock_build.assert_called_once()

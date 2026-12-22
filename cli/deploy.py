@@ -109,7 +109,7 @@ def _cfn_tag_multi_constructor(loader, tag_suffix, node):
 _CfnLoader.add_multi_constructor("!", _cfn_tag_multi_constructor)
 
 from pathlib import Path
-from typing import Optional
+from typing import Dict, List, Optional, Tuple
 from botocore.exceptions import ClientError
 
 import boto3
@@ -121,6 +121,105 @@ from lib.logger import ScriptLogger, ConsoleAndLog, Log
 from lib.atlantis import DefaultsLoader, SamconfigReader, Utils
 from lib.gitops import Git
 from lib.tools import Colorize
+
+
+# The helpers below sit after the imports (not directly under the _CfnLoader
+# registration) because their annotations need the typing names imported above.
+def _read_declared_parameter_names(template_text: str) -> List[str]:
+    """Return the names in the template's top-level Parameters section.
+
+    Args:
+        template_text: The resolved template, YAML or JSON.
+
+    Returns:
+        List[str]: Keys of the Parameters mapping in template order. Empty
+        when the template has no Parameters key.
+
+    Raises:
+        ValueError: When the text is not valid YAML, the top level is not a
+            mapping, or Parameters is present but is not a mapping (this
+            includes an empty `Parameters:` line, which parses as null).
+
+    Example:
+        >>> _read_declared_parameter_names("Parameters:\\n  Prefix:\\n    Type: String")
+        ['Prefix']
+    """
+    try:
+        template = yaml.load(template_text, Loader=_CfnLoader)
+    except yaml.YAMLError as e:
+        raise ValueError(f"Template is not valid YAML or JSON: {str(e)}") from e
+
+    if not isinstance(template, dict):
+        raise ValueError("Template top level is not a mapping")
+
+    if 'Parameters' not in template:
+        return []
+
+    declared = template['Parameters']
+    if not isinstance(declared, dict):
+        raise ValueError("Template Parameters section is not a mapping")
+
+    return [str(key) for key in declared]
+
+
+def _split_declared_parameters(
+    params: Dict[str, str], declared_names: List[str]
+) -> Tuple[Dict[str, str], List[str]]:
+    """Split samconfig parameters into declared and undeclared ones.
+
+    Args:
+        params: Parameter overrides from the samconfig, in samconfig order.
+        declared_names: Parameter names the template declares.
+
+    Returns:
+        Tuple of (kept, dropped). kept holds the declared entries with their
+        values unchanged, and dropped lists the undeclared keys. Both keep the
+        samconfig order.
+
+    Example:
+        >>> _split_declared_parameters({'A': '1', 'B': '2'}, ['A'])
+        ({'A': '1'}, ['B'])
+    """
+    declared = set(declared_names)
+    kept = {key: value for key, value in params.items() if key in declared}
+    dropped = [key for key in params if key not in declared]
+    return kept, dropped
+
+
+def _get_undeclared_parameter_warning(
+    dropped: List[str], infra_type: str, prefix: str,
+    project_id: str, stage_id: Optional[str]
+) -> str:
+    """Build the one-line warning for parameters the template does not declare.
+
+    The text names the keys only, never their values. The stage ID is left out
+    of the suggested config.py command when it is None, empty, or ``default``
+    (the deploy.py default for the optional argument).
+
+    Args:
+        dropped: Parameter keys that were not sent to CloudFormation.
+        infra_type: Infrastructure type (for example ``pipeline``).
+        prefix: Prefix of the deployment.
+        project_id: Project ID of the deployment.
+        stage_id: Stage ID of the deployment, or None.
+
+    Returns:
+        str: The warning text, without a ``Warning:`` label.
+
+    Example:
+        >>> _get_undeclared_parameter_warning(['DeployBucket'], 'pipeline', 'acme', 'myapp', 'test')
+        'Parameters not declared by the template were not sent to CloudFormation: DeployBucket. To remove them from the samconfig, run ./cli/config.py pipeline acme myapp test'
+    """
+    command = f"./cli/config.py {infra_type} {prefix} {project_id}"
+    if stage_id and stage_id != "default":
+        command += f" {stage_id}"
+
+    return (
+        "Parameters not declared by the template were not sent to "
+        f"CloudFormation: {', '.join(dropped)}. "
+        f"To remove them from the samconfig, run {command}"
+    )
+
 
 if sys.version_info[0] < 3:
     sys.stderr.write("Error: Python 3 is required\n")
@@ -1203,6 +1302,39 @@ class TemplateDeployer:
             'tags': merged.get('tags', ''),
         }
 
+    def _warn_undeclared_parameters(self, dropped: List[str]) -> None:
+        """Warn that parameters the template does not declare were left out.
+
+        Writes nothing when ``dropped`` is empty. The text names the keys only,
+        never their values, and comes from
+        ``_get_undeclared_parameter_warning()``.
+
+        Headless output (``self.override_confirm_changeset`` is true): one
+        ``Warning: <text>`` line on standard error, then the same text in the
+        log file only. Standard output stays empty.
+
+        Interactive output: the text through ``ConsoleAndLog.warning()``, which
+        writes it to the console and the log file.
+
+        Args:
+            dropped: Parameter keys that were not sent to CloudFormation.
+
+        Example:
+            >>> deployer._warn_undeclared_parameters(['DeployBucket'])
+        """
+        if not dropped:
+            return
+
+        text = _get_undeclared_parameter_warning(
+            dropped, self.infra_type, self.prefix, self.project_id, self.stage_id
+        )
+
+        if self.override_confirm_changeset:
+            click.echo(f"Warning: {text}", err=True)
+            Log.warning(text)
+        else:
+            ConsoleAndLog.warning(text)
+
     def _cfn_deploy_packaged(
         self, template_path: Path, deploy_params: dict
     ) -> int:
@@ -1215,8 +1347,13 @@ class TemplateDeployer:
         directly via boto3 bypasses this pre-validation — CloudFormation handles
         ``AWS::Include`` macros natively during stack execution.
 
+        Parameters in the samconfig that the template does not declare are left
+        out of the change set and named in a warning, because CloudFormation
+        rejects them while ``sam deploy`` drops them. The samconfig is not
+        changed.
+
         Uses a CloudFormation change set workflow:
-        1. Read template body from local packaged template file
+        1. Read the template and its declared parameter names
         2. Create a change set (CREATE or UPDATE depending on stack state)
         3. Wait for change set to finish creating
         4. If no changes, return 0 (no-op)
@@ -1233,6 +1370,8 @@ class TemplateDeployer:
 
         Returns:
             0 on success (including no-change deployments), 1 on failure.
+            1 is also returned, before any AWS call, when the template cannot
+            be read or its ``Parameters`` section is malformed.
 
         Example:
             >>> params = deployer._read_deploy_params_for_packaged()
@@ -1257,18 +1396,35 @@ class TemplateDeployer:
 
         # Parse parameter_overrides string → list of {ParameterKey, ParameterValue}
         params_dict = SamconfigReader.parse_parameter_overrides(parameter_overrides_str)
+
+        # Read the resolved template once: its text is both the change set body
+        # and the source of the declared parameter names.
+        try:
+            with open(template_path, 'r') as f:
+                template_body = f.read()
+            declared_names = _read_declared_parameter_names(template_body)
+        except (OSError, ValueError) as e:
+            ConsoleAndLog.error(
+                f"Failed to read parameters from template {template_path}: {str(e)}"
+            )
+            return 1
+
+        # CloudFormation rejects parameters the template does not declare, while
+        # sam deploy drops them. Match sam deploy so samconfigs written by
+        # earlier config.py runs still deploy. The samconfig itself is not
+        # changed.
+        kept_params, dropped_keys = _split_declared_parameters(
+            params_dict, declared_names
+        )
+        self._warn_undeclared_parameters(dropped_keys)
         cfn_parameters = [
             {'ParameterKey': k, 'ParameterValue': v}
-            for k, v in params_dict.items()
+            for k, v in kept_params.items()
         ]
 
         # Parse tags string → list of {Key, Value}
         tags_dict = SamconfigReader.parse_parameter_overrides(tags_str)
         cfn_tags = [{'Key': k, 'Value': v} for k, v in tags_dict.items()]
-
-        # Read template body
-        with open(template_path, 'r') as f:
-            template_body = f.read()
 
         cfn_client = self.aws_session.get_client('cloudformation', region)
 

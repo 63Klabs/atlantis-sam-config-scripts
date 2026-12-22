@@ -171,8 +171,8 @@ class TestValidateAllParametersEdgeCases:
         failures = cm.validate_all_parameters(skeleton, parameters)
         assert failures == []
 
-    def test_parameter_not_in_template_is_skipped(self):
-        """Parameters in skeleton but not in template definitions are skipped."""
+    def test_undeclared_parameter_is_reported(self):
+        """A parameter in the skeleton that the template does not declare is a failure."""
         cm = _create_config_manager()
         skeleton = {
             "deployments": {
@@ -195,7 +195,11 @@ class TestValidateAllParametersEdgeCases:
             },
         }
         failures = cm.validate_all_parameters(skeleton, parameters)
-        assert failures == []
+        assert len(failures) == 1
+        failure = failures[0]
+        assert failure["parameter"] == "UnknownParam"
+        assert failure["is_undeclared"] is True
+        assert "value" not in failure
 
     def test_empty_value_with_default_is_valid(self):
         """Empty value for a parameter with a Default defined is valid."""
@@ -284,3 +288,110 @@ class TestValidateAllParametersEdgeCases:
         assert failure["value"] == "X"
         assert isinstance(failure["reason"], str)
         assert len(failure["reason"]) > 0
+
+
+def _make_skeleton(**stages):
+    """Build a skeleton with one entry per stage keyword.
+
+    Args:
+        **stages: Stage id mapped to its parameter_overrides dict.
+
+    Returns:
+        dict: Skeleton with deployments.<stage>.deploy.parameters.parameter_overrides.
+    """
+    return {
+        "deployments": {
+            stage_id: {
+                "deploy": {"parameters": {"parameter_overrides": overrides}}
+            }
+            for stage_id, overrides in stages.items()
+        }
+    }
+
+
+class TestValidateAllParametersUndeclared:
+    """Test reporting of parameters the template does not declare."""
+
+    def test_several_undeclared_parameters_are_reported(self):
+        """Every undeclared name is reported, in skeleton order."""
+        cm = _create_config_manager()
+        skeleton = _make_skeleton(dev={
+            "DeployBucket": "secret-bucket-123",
+            "Prefix": "acme",
+            "CodeCommitBranch": "main",
+            "ServiceRolePath": "/",
+        })
+        parameters = {"Prefix": {"Type": "String", "MinLength": 2}}
+        failures = cm.validate_all_parameters(skeleton, parameters)
+        assert [f["parameter"] for f in failures] == [
+            "DeployBucket",
+            "CodeCommitBranch",
+            "ServiceRolePath",
+        ]
+        assert all(f["is_undeclared"] is True for f in failures)
+        assert all("value" not in f for f in failures)
+
+    def test_undeclared_and_constraint_failures_reported_together(self):
+        """Undeclared and constraint failures are both collected, each in its own shape."""
+        cm = _create_config_manager()
+        skeleton = _make_skeleton(dev={
+            "Extra": "x",
+            "Prefix": "INVALID_UPPER",
+        })
+        parameters = {
+            "Prefix": {
+                "Type": "String",
+                "AllowedPattern": "^[a-z][a-z0-9]{1,7}$",
+            },
+        }
+        failures = cm.validate_all_parameters(skeleton, parameters)
+        assert len(failures) == 2
+
+        undeclared = failures[0]
+        assert undeclared["parameter"] == "Extra"
+        assert undeclared["is_undeclared"] is True
+        assert "value" not in undeclared
+
+        constraint = failures[1]
+        assert constraint["parameter"] == "Prefix"
+        assert constraint["value"] == "INVALID_UPPER"
+        assert "is_undeclared" not in constraint
+        assert constraint["reason"]
+
+    def test_undeclared_parameter_in_second_stage_is_reported(self):
+        """Undeclared parameters are found in every stage under deployments."""
+        cm = _create_config_manager()
+        skeleton = _make_skeleton(
+            dev={"Prefix": "acme"},
+            test={"Prefix": "acme", "OnlyInTest": "value"},
+        )
+        parameters = {"Prefix": {"Type": "String"}}
+        failures = cm.validate_all_parameters(skeleton, parameters)
+        assert len(failures) == 1
+        assert failures[0]["parameter"] == "OnlyInTest"
+        assert failures[0]["is_undeclared"] is True
+        assert "value" not in failures[0]
+
+    def test_only_declared_parameters_returns_no_undeclared_failures(self):
+        """When every skeleton key is declared and valid, no failure is returned."""
+        cm = _create_config_manager()
+        skeleton = _make_skeleton(
+            dev={"Prefix": "acme", "ProjectId": "myapp"},
+            test={"Prefix": "acme", "ProjectId": "myapp"},
+        )
+        parameters = {
+            "Prefix": {"Type": "String", "MinLength": 2},
+            "ProjectId": {"Type": "String", "MinLength": 1},
+        }
+        failures = cm.validate_all_parameters(skeleton, parameters)
+        assert not [f for f in failures if f.get("is_undeclared")]
+        assert failures == []
+
+    @pytest.mark.parametrize("definition", [{}, None])
+    def test_declared_parameter_with_empty_definition_is_not_a_failure(self, definition):
+        """A declared parameter whose definition is empty has no constraints to fail."""
+        cm = _create_config_manager()
+        skeleton = _make_skeleton(dev={"Foo": "anything"})
+        parameters = {"Foo": definition}
+        failures = cm.validate_all_parameters(skeleton, parameters)
+        assert failures == []

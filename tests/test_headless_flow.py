@@ -23,7 +23,7 @@ import pytest
 # Add cli directory to path for imports
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'cli'))
 
-from config import run_headless_mode, ConfigManager, main
+from config import run_headless_mode, ConfigManager, main, UNDECLARED_PARAMETER_HINT
 
 
 # ---------------------------------------------------------------------------
@@ -235,6 +235,150 @@ class TestHeadlessValidationFailures:
 
 
 # ---------------------------------------------------------------------------
+# Test: Undeclared parameters are rejected before anything is written (Req 7.5)
+# ---------------------------------------------------------------------------
+
+class TestHeadlessUndeclaredParameters:
+    """Test that a skeleton parameter the template does not declare stops the run."""
+
+    @patch('config.Git')
+    @patch.object(ConfigManager, '__init__', lambda self, *a, **kw: None)
+    def test_undeclared_parameter_exits_before_any_write(self, mock_git):
+        """An undeclared parameter exits with the name-only error and writes nothing."""
+        args = _make_headless_args()
+
+        skeleton = _valid_skeleton()
+        skeleton['deployments']['dev']['deploy']['parameters']['parameter_overrides'][
+            'DeployBucket'] = 'secret-bucket-123'
+        fake_path = MagicMock(spec=Path)
+        fake_path.exists.return_value = True
+
+        template_parameters = {
+            'Prefix': {'Type': 'String'},
+            'ProjectId': {'Type': 'String'},
+            'StageId': {'Type': 'String'},
+        }
+
+        with patch.object(ConfigManager, 'get_skeleton_file_path', return_value=fake_path):
+            with patch.object(ConfigManager, 'infra_type', 'pipeline', create=True):
+                with patch.object(ConfigManager, 'prefix', 'acme', create=True):
+                    with patch.object(ConfigManager, 'project_id', 'myapp', create=True):
+                        with patch.object(ConfigManager, 'stage_id', 'dev', create=True):
+                            with patch.object(ConfigManager, 'settings', {'regions': ['us-east-2']}, create=True):
+                                with patch('builtins.open', mock_open(read_data=json.dumps(skeleton))):
+                                    with patch.object(ConfigManager, 'get_latest_version_id', return_value='s3://bucket/template.yml?versionId=new123'):
+                                        with patch.object(ConfigManager, 'get_template_parameters', return_value=([{}], template_parameters)):
+                                            with patch.object(ConfigManager, 'validate_atlantis_deploy_params', return_value=[]):
+                                                with patch.object(ConfigManager, 'build_config_headless') as mock_build:
+                                                    with patch.object(ConfigManager, 'save_config') as mock_save:
+                                                        with patch('config.get_skeleton_name_mismatches') as mock_mismatches:
+                                                            with pytest.raises(SystemExit) as exc_info:
+                                                                run_headless_mode(args)
+
+        error_msg = exc_info.value.code
+        assert isinstance(error_msg, str)
+        assert error_msg.startswith("Error: validation failed:")
+        assert "  Parameter 'DeployBucket' is not declared by the template." in error_msg
+        assert error_msg.endswith("  " + UNDECLARED_PARAMETER_HINT)
+        assert "secret-bucket-123" not in error_msg
+
+        mock_build.assert_not_called()
+        mock_save.assert_not_called()
+        mock_mismatches.assert_not_called()
+        mock_git.headless_git_commit_and_push.assert_not_called()
+        fake_path.unlink.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Test: Headless mode never writes under defaults/ (Req 7.6)
+# ---------------------------------------------------------------------------
+
+def _snapshot_tree(root):
+    """Record relative path, kind, bytes, and mtime in ns for every entry under root.
+
+    Args:
+        root (Path): Directory to walk.
+
+    Returns:
+        dict: Maps each relative path to a tuple of (kind, content, st_mtime_ns).
+            Content is None for directories. The root itself is included as ".".
+    """
+    snapshot = {}
+    for path in [root, *sorted(root.rglob('*'))]:
+        relative = path.relative_to(root).as_posix()
+        content = path.read_bytes() if path.is_file() else None
+        kind = 'file' if path.is_file() else 'dir'
+        snapshot[relative] = (kind, content, path.stat().st_mtime_ns)
+    return snapshot
+
+
+class TestHeadlessDoesNotWriteDefaults:
+    """Test that a headless run leaves the defaults/ directory untouched."""
+
+    @patch('config.Git')
+    @patch.object(ConfigManager, '__init__', lambda self, *a, **kw: None)
+    def test_headless_run_leaves_defaults_unchanged(self, mock_git, tmp_path, monkeypatch):
+        """The real save_config() writes the samconfig and nothing under defaults/."""
+        monkeypatch.chdir(tmp_path)
+
+        defaults_dir = tmp_path / 'defaults'
+        defaults_dir.mkdir()
+        (defaults_dir / 'defaults.json').write_bytes(b'{"atlantis": {"role_arn": "arn:aws:iam::123456789012:role/known"}}\n')
+        (defaults_dir / 'acme-defaults.json').write_bytes(b'{"parameter_overrides": {"RolePath": "/acme/"}}\n')
+        samconfig_dir = tmp_path / 'samconfigs'
+        samconfig_dir.mkdir()
+        samconfig_path = samconfig_dir / 'samconfig-acme-myapp-pipeline.toml'
+
+        skeleton_path = tmp_path / 'local-init' / 'acme-myapp-dev-pipeline.json'
+        skeleton_path.parent.mkdir()
+        skeleton_path.write_text(json.dumps(_valid_skeleton()))
+
+        built_config = {
+            'atlantis': {'deploy': {'parameters': {
+                'template_file': 's3://bucket/template.yml?versionId=abc123',
+            }}},
+            'deployments': {'dev': {'deploy': {'parameters': {
+                'stack_name': 'acme-myapp-dev-pipeline',
+                'parameter_overrides': {'Prefix': 'acme', 'ProjectId': 'myapp', 'StageId': 'dev'},
+                'tags': [{'Key': 'Environment', 'Value': 'dev'}],
+            }}}},
+        }
+        template_parameters = {
+            'Prefix': {'Type': 'String'},
+            'ProjectId': {'Type': 'String'},
+            'StageId': {'Type': 'String'},
+        }
+
+        before = _snapshot_tree(defaults_dir)
+
+        with patch.object(ConfigManager, 'get_skeleton_file_path', return_value=skeleton_path), \
+             patch.object(ConfigManager, 'infra_type', 'pipeline', create=True), \
+             patch.object(ConfigManager, 'prefix', 'acme', create=True), \
+             patch.object(ConfigManager, 'project_id', 'myapp', create=True), \
+             patch.object(ConfigManager, 'stage_id', 'dev', create=True), \
+             patch.object(ConfigManager, 'profile', 'default', create=True), \
+             patch.object(ConfigManager, 'template_file', 's3://bucket/template.yml?versionId=abc123', create=True), \
+             patch.object(ConfigManager, 'settings', {'regions': ['us-east-2']}, create=True), \
+             patch.object(ConfigManager, 'get_samconfig_file_path', return_value=samconfig_path), \
+             patch.object(ConfigManager, 'get_settings_dir', return_value=tmp_path / 'settings'), \
+             patch.object(ConfigManager, 'get_latest_version_id', return_value='s3://bucket/template.yml?versionId=new123'), \
+             patch.object(ConfigManager, 'get_template_parameters', return_value=([{}], template_parameters)), \
+             patch.object(ConfigManager, 'validate_all_parameters', return_value=[]), \
+             patch.object(ConfigManager, 'validate_atlantis_deploy_params', return_value=[]), \
+             patch.object(ConfigManager, 'read_samconfig', return_value={}), \
+             patch.object(ConfigManager, 'build_config_headless', return_value=built_config), \
+             patch('click.confirm', side_effect=AssertionError("prompted")) as mock_confirm, \
+             patch('click.prompt', side_effect=AssertionError("prompted")) as mock_prompt:
+            run_headless_mode(_make_headless_args())
+
+        mock_confirm.assert_not_called()
+        mock_prompt.assert_not_called()
+        assert samconfig_path.exists()
+        assert _snapshot_tree(defaults_dir) == before
+        mock_git.headless_git_commit_and_push.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
 # Test: Successful end-to-end flow (Req 6.5, 6.6)
 # ---------------------------------------------------------------------------
 
@@ -266,8 +410,7 @@ class TestHeadlessSuccessfulFlow:
                                                     with patch.object(ConfigManager, 'read_samconfig', return_value={}):
                                                         with patch.object(ConfigManager, 'build_config_headless', return_value={'deployments': {'dev': {'deploy': {'parameters': {}}}}}) as mock_build:
                                                             with patch.object(ConfigManager, 'save_config') as mock_save:
-                                                                with patch('config._headless_auto_save_defaults'):
-                                                                    run_headless_mode(args)
+                                                                run_headless_mode(args)
 
         # save_config was called
         mock_save.assert_called_once()
@@ -301,8 +444,7 @@ class TestHeadlessSuccessfulFlow:
                                                     with patch.object(ConfigManager, 'read_samconfig', return_value={}):
                                                         with patch.object(ConfigManager, 'build_config_headless', return_value={'deployments': {'dev': {'deploy': {'parameters': {}}}}}):
                                                             with patch.object(ConfigManager, 'save_config'):
-                                                                with patch('config._headless_auto_save_defaults'):
-                                                                    run_headless_mode(args)
+                                                                run_headless_mode(args)
 
         mock_git.headless_git_pull.assert_called_once()
 
@@ -341,8 +483,7 @@ class TestHeadlessDeployInvocation:
                                                     with patch.object(ConfigManager, 'read_samconfig', return_value={}):
                                                         with patch.object(ConfigManager, 'build_config_headless', return_value={'deployments': {'dev': {'deploy': {'parameters': {}}}}}):
                                                             with patch.object(ConfigManager, 'save_config'):
-                                                                with patch('config._headless_auto_save_defaults'):
-                                                                    run_headless_mode(args)
+                                                                run_headless_mode(args)
 
         # Verify subprocess.run was called with deploy script
         mock_subprocess.assert_called_once()
@@ -382,9 +523,8 @@ class TestHeadlessDeployInvocation:
                                                     with patch.object(ConfigManager, 'read_samconfig', return_value={}):
                                                         with patch.object(ConfigManager, 'build_config_headless', return_value={'deployments': {'dev': {'deploy': {'parameters': {}}}}}):
                                                             with patch.object(ConfigManager, 'save_config'):
-                                                                with patch('config._headless_auto_save_defaults'):
-                                                                    with pytest.raises(SystemExit) as exc_info:
-                                                                        run_headless_mode(args)
+                                                                with pytest.raises(SystemExit) as exc_info:
+                                                                    run_headless_mode(args)
 
         assert exc_info.value.code == 2
 
@@ -415,8 +555,7 @@ class TestHeadlessDeployInvocation:
                                                     with patch.object(ConfigManager, 'read_samconfig', return_value={}):
                                                         with patch.object(ConfigManager, 'build_config_headless', return_value={'deployments': {'dev': {'deploy': {'parameters': {}}}}}):
                                                             with patch.object(ConfigManager, 'save_config'):
-                                                                with patch('config._headless_auto_save_defaults'):
-                                                                    run_headless_mode(args)
+                                                                run_headless_mode(args)
 
         call_args = mock_subprocess.call_args[0][0]
         assert '--profile' in call_args

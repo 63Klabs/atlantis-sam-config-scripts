@@ -54,6 +54,24 @@ To update your local cli scripts from GitHub repository:
   - The rule applies to the SAM config repository that contains `cli/`. The application repositories this script creates still use the `dev`, `test`, and `main` branches.
 - **Script: report_pipelines_managed_arns_param.py v0.1.0** - Stopped the script with exit status 1 unless the SAM config repository has `main` checked out [Spec: 0-0-23-ensure-scripts-are-running-on-the-main-branch](.kiro/specs/0-0-23-ensure-scripts-are-running-on-the-main-branch/), addresses [#13](https://github.com/63Klabs/atlantis-sam-config-scripts/issues/13)
   - A detached HEAD, a directory that is not a git repository, and a missing git installation also stop the script. The check runs right after the arguments are read, before any AWS login.
+- **defaults/pipeline/sample.defaults.json** - Removed the obsolete `DeployBucket` parameter override [Spec: 0-0-23-review-skeleton-creation-and-headless-for-config](.kiro/specs/0-0-23-review-skeleton-creation-and-headless-for-config/), addresses [#6](https://github.com/63Klabs/atlantis-sam-config-scripts/issues/6) (This will only affect new installs, not updates from the update.py script)
+
+### Removed
+- **Script: config.py v0.3.0** - Stopped saving values to `defaults/` in every mode [Spec: 0-0-23-review-skeleton-creation-and-headless-for-config](.kiro/specs/0-0-23-review-skeleton-creation-and-headless-for-config/), addresses [#6](https://github.com/63Klabs/atlantis-sam-config-scripts/issues/6)
+  - The `Would you like to save this '<param>' value as the default choice ...` prompts no longer appear, and no file under `defaults/` is created or changed. `config.py` still reads `defaults/` to pre-fill prompts and skeletons. Admins maintain those files.
+  - **Action for admins:** review `defaults/` for `{prefix}-defaults.json` files created by earlier runs, including files for mistyped prefixes, and delete the ones you do not want.
+
+### Fixed
+- **Script: config.py v0.3.0** - Fixed `--skeleton` and `--headless` writing parameters the template does not declare [Spec: 0-0-23-review-skeleton-creation-and-headless-for-config](.kiro/specs/0-0-23-review-skeleton-creation-and-headless-for-config/), addresses [#6](https://github.com/63Klabs/atlantis-sam-config-scripts/issues/6)
+  - The skeleton contains only the template's parameters. The `parameter_overrides` keys match the template's parameters, in template order.
+  - `--headless` rejects parameters the template does not declare and names each one without its value. It exits with status 1, writes `Error: validation failed:` lines and a hint line to standard error, and writes nothing else. The skeleton file is kept.
+  - `--headless` no longer prompts to save defaults.
+  - Existing skeletons in `local-init/` that contain undeclared parameters must be edited or regenerated with `--skeleton`.
+- **Script: deploy.py v0.3.0** - Fixed `Parameters: [...] do not exist in the template` failures on the CloudFormation change-set path (templates with S3 `AWS::Include`) [Spec: 0-0-23-review-skeleton-creation-and-headless-for-config](.kiro/specs/0-0-23-review-skeleton-creation-and-headless-for-config/), addresses [#6](https://github.com/63Klabs/atlantis-sam-config-scripts/issues/6)
+  - Parameters the template does not declare are no longer sent to CloudFormation, and a warning names them without their values. Samconfigs written by earlier headless runs deploy without edits.
+  - `deploy.py` does not change the samconfig. Rerun `config.py` for the stage to remove the keys.
+  - With `--headless`, the warning is one `Warning:` line on standard error.
+  - A template that cannot be read or parsed stops the deploy with exit status 1 before any AWS call.
 
 ### Security
 - **Script: config.py v0.2.1** - Rejected `prefix`, `project_id`, and `stage_id` values that contain anything other than lowercase letters, digits, and dashes, or that start with a dash [Spec: 0-0-23-config-py-validate-prefix-and-project-id](.kiro/specs/0-0-23-config-py-validate-prefix-and-project-id/), addresses [#18](https://github.com/63Klabs/atlantis-sam-config-scripts/issues/18)

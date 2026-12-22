@@ -224,7 +224,7 @@ Add one fail-closed branch check to `cli/lib/gitops.py` and call it from all sev
   - Ensure all tests pass, ask the user if questions arise.
   - _Requirements: 7.1 to 7.4, 8.1 to 8.10, 9.1 to 9.8_
 
-- [~] 12. Release verification and housekeeping (maintainer task)
+- [x] 12. Release verification and housekeeping (maintainer task)
   - **The agent does not create branches in, push to, or deploy from a real SAM config repository without the maintainer's go-ahead. Use a scratch clone.**
   - **Interactive blocked runs (requirement 10.1):** in a scratch clone with `main` and a second branch, check out the second branch. Run `./cli/config.py pipeline acme myapp test` and `./cli/deploy.py pipeline acme myapp test`. Confirm each shows the red bordered banner, exits 1, and asks for no AWS login.
   - **Headless blocked run (requirement 10.2):** on the second branch, run `./cli/deploy.py pipeline acme myapp test --headless`. Confirm standard output is empty, standard error holds the `Error:` lines, and the exit status is 1.

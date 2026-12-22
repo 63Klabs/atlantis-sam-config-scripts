@@ -644,19 +644,21 @@ class ConfigManager:
         """
         Validate all parameter values from skeleton against template constraints.
 
-        Iterates over all parameter_overrides in the skeleton, calls validate_parameter()
-        for each, and collects ALL failures rather than stopping at the first.
+        Iterates over all parameter_overrides of every stage in the skeleton and
+        collects ALL failures rather than stopping at the first. A key the template
+        does not declare is reported as an undeclared parameter failure. A declared
+        parameter with an empty definition has no constraints and is skipped. Every
+        other parameter is checked with validate_parameter().
 
         Args:
             skeleton: Parsed skeleton file content
             parameters: Template parameter definitions
 
         Returns:
-            List[Dict]: List of validation failures, each with keys:
-                - parameter: parameter name
-                - value: provided value
-                - reason: constraint violation description
-            Empty list means all valid.
+            List[Dict]: Failures in skeleton order. Empty when everything is valid.
+                A constraint failure has keys parameter, value, and reason.
+                An undeclared parameter failure has keys parameter, reason, and
+                is_undeclared (True), and no value key, so its value is never shown.
         """
         failures = []
 
@@ -671,10 +673,17 @@ class ConfigManager:
             )
 
             for param_name, value in parameter_overrides.items():
-                param_def = parameters.get(param_name, {})
+                if param_name not in parameters:
+                    failures.append({
+                        'parameter': param_name,
+                        'reason': 'Parameter is not declared by the template.',
+                        'is_undeclared': True,
+                    })
+                    continue
+
+                param_def = parameters[param_name]
                 if not param_def:
-                    # Parameter not found in template — skip validation
-                    # (it may be an extra parameter that the template doesn't define)
+                    # Declared with an empty definition: there are no constraints to check.
                     continue
 
                 result = self.validate_parameter(str(value), param_def)
@@ -994,165 +1003,6 @@ class ConfigManager:
     # - Read in Settings and Defaults
     # -------------------------------------------------------------------------
 
-    def check_for_default_json(self, atlantis: Dict, parameter_overrides: Dict) -> None:
-        """Check if settings/defaults.json and/or <prefix>-defaults.json exists.
-        If not, offer to save region to defaults.json
-        If user chooses no to region, save a blank file as a sample.
-        If prefix-defaults.json doesn't exist, offer to save s3_bucket (and region if not saved to defaults)"""
-
-        defaults_path = self.get_settings_dir() / "defaults.json"
-        prefix_defaults_path = self.get_settings_dir() / f"{self.prefix}-defaults.json"
-
-        defaults_data = {}
-        prefix_defaults_data = {}
-
-        skip = {}
-        
-        # Create settings directory if it doesn't exist
-        os.makedirs(self.get_settings_dir(), exist_ok=True)
-
-        current_params = {
-            "atlantis": atlantis.get('deploy', {}).get('parameters', {}),
-            "parameter_overrides": parameter_overrides
-        }
-
-        click.echo(Colorize.divider())
-        click.echo(Colorize.output_bold("Atlantis Configuration Defaults:"))
-        print()
-
-        # Read, Prompt User, and Write defaults.json
-        default_file_data = self.read_defaults_file(defaults_path)
-        defaults_data, skip = self.set_future_defaults(current_params, default_file_data, skip, 'ALL')
-        if self.write_defaults_file(defaults_path, defaults_data):
-            click.echo(Colorize.success(f"Saved default configuration to {defaults_path}"))
-        else:
-            click.echo(Colorize.error(f"Failed to save default configuration to {defaults_path}"))
-
-        print()
-        click.echo(Colorize.divider())
-        click.echo(Colorize.output_bold(f"Prefix Defaults ({self.prefix}):"))
-        print()
-            
-        # Read, Prompt User, and Write defaults.json
-        prefix_default_file_data = self.read_defaults_file(prefix_defaults_path)
-        prefix_defaults_data, skip = self.set_future_defaults(current_params, prefix_default_file_data, skip, self.prefix)
-        if self.write_defaults_file(prefix_defaults_path, prefix_defaults_data):
-            click.echo(Colorize.success(f"Saved prefix default configuration to {defaults_path}"))
-        else:
-            click.echo(Colorize.error(f"Failed to save prefix default configuration to {defaults_path}"))
-
-        # # add in the role arn
-        # role_arn = atlantis.get('deploy', {}).get('parameters', {}).get('role_arn')
-        # # Prompt for role_arn if not saved in prefix-defaults.json
-        # if role_arn:
-        #     click.echo(Colorize.output_with_value(f"Current {self.infra_type.capitalize()} Service Role ARN:", role_arn))
-        #     save_role_arn_prefix = click.confirm(
-        #         Colorize.question(f"Would you like to save this {self.infra_type.capitalize()} Service Role ARN as the default for this prefix?"),
-        #         default=True
-        #     )
-            
-        #     if save_role_arn_prefix:
-        #         prefix_defaults_data["atlantis"]["role_arn"] = { self.infra_type: role_arn}
-
-    def set_future_defaults(self, current_params: Dict, default_file_data: Dict, skip: Dict, scope: Optional[str] = 'ALL') -> tuple[Dict, Dict]:
-        """Set the default parameters for configurations
-
-        Args:
-            current_params (Dict): The deploy configuration
-            default_file_data: (Dict): Existing data from the defaults file
-            skip (Dict): A dictionary { "atlantis": [], "parameter_overrides": []}
-            scope (str, optional): The scope of the configuration. Defaults to None.
-        """
-
-        if scope != 'ALL' and scope != self.prefix:
-            scope = 'ALL'
-
-        possible_defaults = [ 
-            {'name': 'atlantis', 'params': ['region', 's3_bucket'] },
-            {'name': 'parameter_overrides', 'params': ['RolePath', 'ServiceRolePath', 'PermissionsBoundaryArn', 'S3BucketNameOrgPrefix', 'ParameterStoreHierarchy'] }
-        ]
-
-        if scope != 'ALL':
-            # add 'role_arn' to the list of parameters to check
-            possible_defaults[0]['params'].append('role_arn')
-
-        for section in possible_defaults:
-
-            section_name = section['name']
-            section_params = section['params']
-            curr_deploy_params_for_section = current_params.get(section_name, {})
-
-            for param in section_params:
-
-                if section_name in skip and param in skip[section_name]:
-                    continue
-
-                default_param = param
-                if param == 'role_arn':
-                    if self.infra_type == 'storage':
-                        default_param = 'StorageServiceRoleArn'
-                    elif self.infra_type == 'pipeline':
-                        default_param = 'PipelineServiceRoleArn'
-                    elif self.infra_type == 'network':
-                        default_param = 'NetworkServiceRoleArn'
-
-                param_is_not_set = True if "" == default_file_data.get(section_name, {}).get(default_param, "") else False
-
-                if param in curr_deploy_params_for_section and param_is_not_set:
-                    if curr_deploy_params_for_section[param]:
-                        print()
-                        click.echo(Colorize.output_with_value(f"Current {param}:", curr_deploy_params_for_section[param]))
-                        save_param = click.confirm(
-                            Colorize.question(f"Would you like to save this '{param}' value as the default choice for '{scope}' configurations?"),
-                            default=True
-                        )
-
-                        if save_param:
-                            if section_name not in skip:
-                                skip[section_name] = []
-                            skip[section_name].append(param)
-                            default_file_data[section_name][default_param] = curr_deploy_params_for_section[param]
-
-        return (default_file_data, skip)
-        
-    def read_defaults_file(self, file_path: str) -> Dict:
-        """Read in a single defaults file"""
-        if os.path.exists(file_path):
-
-            # read in defaults.json
-            try:
-                Log.info(f"Reading {file_path}")
-                with open(file_path, 'r') as f:
-                    defaults_data = json.load(f)
-                return defaults_data
-            except Exception as e:
-                click.echo(Colorize.error(f"Error reading {file_path} {str(e)}"))
-                Log.error(f"Error reading {file_path}: {str(e)}")
-                Log.error(f"Error occurred at:\n{traceback.format_exc()}")
-                return
-        else:
-            Log.info(f"Defaults file does not yet exist: {file_path}")
-
-            return {
-                "atlantis": {},
-                "parameter_overrides": {},
-                "tags": []
-            }
-    
-    def write_defaults_file(self, file_path: str, defaults_data: Dict) -> bool:
-        """Write to a defaults file"""
-        try:
-            with open(file_path, 'w') as f:
-                json.dump(defaults_data, f, indent=2)
-            click.echo(Colorize.output(f"Created {file_path}"))
-            Log.info(f"Created {file_path}")
-            return True
-        except Exception as e:
-            click.echo(Colorize.error(f"Error creating {file_path} {str(e)}"))
-            Log.error(f"Error creating {file_path}: {str(e)}")
-            Log.error(f"Error occurred at:\n{traceback.format_exc()}")
-            return False
-        
     def is_bucket_public(self, bucket: str) -> bool:
         """Buckets are presumed to be private unless otherwise specified
         with a "anonymous" tag in the settings.json file.
@@ -1213,6 +1063,14 @@ class ConfigManager:
                           parameters: Dict, verbose: bool = False) -> Dict:
         """
         Generate a skeleton configuration dictionary.
+
+        parameter_overrides contains exactly one key for each parameter the
+        template declares, in template order. Each value is taken from the
+        merge of stage-derived defaults, the defaults hierarchy, the existing
+        samconfig stage, and the Prefix, ProjectId, and StageId arguments
+        (later sources win). A declared parameter missing from the merge gets
+        the template Default, or '' when the template has none. Keys the
+        template does not declare are left out.
 
         Args:
             template_file: Selected template (full S3 URI with versionId, or local filename)
@@ -1292,33 +1150,39 @@ class ConfigManager:
             atlantis_section['role_arn'] = atlantis_deploy_params['role_arn']
 
         # --- Build parameter_overrides ---
-        parameter_overrides = {}
+        merged_parameter_overrides = {}
 
         # Start with stage-calculated defaults
-        parameter_overrides.update(stage_defaults)
+        merged_parameter_overrides.update(stage_defaults)
 
         # Merge defaults hierarchy parameter_overrides
-        parameter_overrides.update(defaults.get('parameter_overrides', {}))
+        merged_parameter_overrides.update(defaults.get('parameter_overrides', {}))
 
         # Override with samconfig values if available
         if local_config:
             samconfig_params = local_config.get('deployments', {}).get(
                 self.stage_id, {}
             ).get('deploy', {}).get('parameters', {}).get('parameter_overrides', {})
-            parameter_overrides.update(samconfig_params)
+            merged_parameter_overrides.update(samconfig_params)
 
         # Set Prefix, ProjectId, StageId from instance values
         if 'Prefix' in parameters:
-            parameter_overrides['Prefix'] = self.prefix
+            merged_parameter_overrides['Prefix'] = self.prefix
         if 'ProjectId' in parameters:
-            parameter_overrides['ProjectId'] = self.project_id
+            merged_parameter_overrides['ProjectId'] = self.project_id
         if 'StageId' in parameters and self.stage_id != 'default':
-            parameter_overrides['StageId'] = self.stage_id
+            merged_parameter_overrides['StageId'] = self.stage_id
 
-        # Ensure all template parameters have an entry (use Default from template if available)
+        # Build the output from the template's declared parameters only, in template
+        # order. Keys from stage defaults, the defaults hierarchy, or the samconfig
+        # that the template does not declare are dropped: CloudFormation rejects
+        # them on the change-set path, and headless mode now rejects them too.
+        parameter_overrides = {}
         for param_name, param_def in parameters.items():
-            if param_name not in parameter_overrides:
-                parameter_overrides[param_name] = param_def.get('Default', '')
+            if param_name in merged_parameter_overrides:
+                parameter_overrides[param_name] = merged_parameter_overrides[param_name]
+            else:
+                parameter_overrides[param_name] = (param_def or {}).get('Default', '')
 
         # --- Build tags ---
         # Get default tags from settings and defaults hierarchy
@@ -2161,7 +2025,17 @@ class ConfigManager:
 
 
     def save_config(self, config: Dict) -> None:
-        """Save configuration to samconfig.toml file"""
+        """Save configuration to the samconfig file.
+
+        Writes the header, the atlantis section, and each deployment section,
+        converting parameter_overrides and tags to their string forms, then
+        prints the deploy commands. Does not prompt and does not write files
+        under defaults/.
+
+        Args:
+            config (Dict): Configuration with an 'atlantis' section and a
+                'deployments' mapping of stage IDs to deployment sections.
+        """
 
         try:
             # Get the parameter values from the config
@@ -2278,9 +2152,6 @@ class ConfigManager:
             click.echo(Colorize.output(self.get_script_deploy_command(self.stage_id)))
             print()
 
-            # Check if default.json and prefix.json exists
-            self.check_for_default_json(atlantis_deploy_section.get('atlantis', {}), parameter_values)
-            
         except Exception as e:
             Log.error(f"Error saving configuration: {str(e)}")
             Log.error(f"Error occurred at:\n{traceback.format_exc()}")
@@ -2633,6 +2504,60 @@ class ConfigManager:
 
     # none
         
+# =============================================================================
+# ----- Headless validation error lines ---------------------------------------
+# =============================================================================
+
+UNDECLARED_PARAMETER_HINT = (
+    "Remove the undeclared parameters from the skeleton file, "
+    "or rerun config.py with --skeleton to create a new one."
+)
+
+
+def get_validation_error_lines(failures: List[Dict]) -> List[str]:
+    """Build the lines of the headless validation error message.
+
+    Args:
+        failures: Failures from validate_all_parameters() followed by those
+            from validate_atlantis_deploy_params().
+
+    Returns:
+        List[str]: 'Error: validation failed:' followed by one line per
+        failure, indented by two spaces, in input order. An undeclared
+        parameter line names the parameter without its value. When at least
+        one undeclared parameter is present, UNDECLARED_PARAMETER_HINT is
+        added as the last line, indented by two spaces. An empty input
+        returns an empty list.
+
+    Example:
+        >>> get_validation_error_lines([
+        ...     {'parameter': 'DeployBucket', 'reason': '...', 'is_undeclared': True}])
+        ['Error: validation failed:',
+         "  Parameter 'DeployBucket' is not declared by the template.",
+         '  Remove the undeclared parameters from the skeleton file, or rerun config.py with --skeleton to create a new one.']
+    """
+    if not failures:
+        return []
+
+    lines = ["Error: validation failed:"]
+    has_undeclared = False
+    for failure in failures:
+        if failure.get('is_undeclared', False):
+            has_undeclared = True
+            lines.append(
+                f"  Parameter '{failure['parameter']}' is not declared by the template."
+            )
+        else:
+            lines.append(
+                f"  Parameter '{failure['parameter']}' value '{failure['value']}': {failure['reason']}"
+            )
+
+    if has_undeclared:
+        lines.append('  ' + UNDECLARED_PARAMETER_HINT)
+
+    return lines
+
+
 # =============================================================================
 # ----- Name length warnings --------------------------------------------------
 # =============================================================================
@@ -3142,14 +3067,17 @@ def run_headless_mode(args):
     3. Read and parse skeleton file from local-init/
     4. Resolve template (check for update if applyTemplateUpdateIfAvailable == "y")
     5. Get template parameters via get_template_parameters()
-    6. Validate ALL parameters — collect all errors, exit if any
-    7. Validate atlantis deploy parameters
-    8. Call build_config_headless() with pre-validated values
-    9. Call save_config()
-    10. Auto-save defaults (equivalent to check_for_default_json with "yes")
+    6. Validate ALL parameters, including parameters the template does not
+       declare, and atlantis deploy parameters. Collect all errors, exit 1 if any
+    7. Compare skeleton Prefix/ProjectId/StageId with the arguments
+    8. Show name length warnings (advisory)
+    9. Call build_config_headless() with pre-validated values
+    10. Call save_config()
     11. Delete skeleton file
     12. Git commit & push (automatic, exits on failure)
     13. If --deploy: invoke deploy.py --headless via subprocess
+
+    config.py never writes files under defaults/.
 
     Args:
         args: Parsed command-line arguments from parse_args()
@@ -3199,24 +3127,17 @@ def run_headless_mode(args):
     if not parameters:
         sys.exit(f"Error: template retrieval failed: could not get parameters from {template_file}")
 
-    # 6. Validate ALL parameters — collect all errors, exit if any
+    # 6. Validate ALL parameters (including undeclared ones) and atlantis deploy
+    # parameters — collect all errors, exit 1 if any
     param_failures = config_manager.validate_all_parameters(skeleton, parameters)
 
-    # 7. Validate atlantis deploy parameters
     atlantis_params = skeleton.get('atlantis', {}).get('deploy', {}).get('parameters', {})
     deploy_param_failures = config_manager.validate_atlantis_deploy_params(atlantis_params)
 
-    # Combine all failures and exit if any
     all_failures = param_failures + deploy_param_failures
     if all_failures:
-        error_lines = ["Error: validation failed:"]
-        for failure in all_failures:
-            error_lines.append(
-                f"  Parameter '{failure['parameter']}' value '{failure['value']}': {failure['reason']}"
-            )
-        sys.exit('\n'.join(error_lines))
+        sys.exit('\n'.join(get_validation_error_lines(all_failures)))
 
-    # 8. Call build_config_headless() with pre-validated values
     # Extract parameter_overrides from skeleton
     stage_id = config_manager.stage_id
     parameter_values = (
@@ -3227,6 +3148,7 @@ def run_headless_mode(args):
         .get('parameter_overrides', {})
     )
 
+    # 7. Compare skeleton Prefix/ProjectId/StageId with the arguments.
     # The skeleton was found by the arguments, so they are the source of truth
     # for names. A differing skeleton value would split the samconfig: paths and
     # the stack name follow the arguments while parameter_overrides follow the
@@ -3241,7 +3163,7 @@ def run_headless_mode(args):
         sys.exit('\n'.join(["Error: skeleton file does not match the arguments:"]
                            + [f"  {line}" for line in mismatch_lines]))
 
-    # Advisory name length warning (stderr in headless mode). Runs after the
+    # 8. Advisory name length warning (stderr in headless mode). Runs after the
     # validation exit so it never masks validation errors, and never blocks.
     show_name_length_warnings(
         get_name_length_warnings(
@@ -3266,15 +3188,12 @@ def run_headless_mode(args):
     # Read existing samconfig for local_config
     local_config = config_manager.read_samconfig() or {}
 
+    # 9. Call build_config_headless() with pre-validated values
     config = config_manager.build_config_headless(
         args.infra_type, template_file,
         atlantis_params, parameter_values,
         tags, local_config
     )
-
-    # 9. Auto-save defaults (equivalent to check_for_default_json with "yes" answers)
-    # Must run before save_config() because save_config mutates parameter_overrides from dict to string
-    _headless_auto_save_defaults(config_manager, config)
 
     # 10. Call save_config()
     config_manager.save_config(config)
@@ -3314,105 +3233,6 @@ def run_headless_mode(args):
         result = subprocess.run(deploy_cmd)
         if result.returncode != 0:
             sys.exit(result.returncode)
-
-
-def _headless_auto_save_defaults(config_manager, config):
-    """Auto-save defaults without prompting (headless equivalent of check_for_default_json).
-
-    In headless mode, we automatically save all applicable defaults
-    (equivalent to answering "yes" to all prompts in check_for_default_json).
-
-    Args:
-        config_manager: ConfigManager instance
-        config: The built config dictionary
-    """
-    defaults_path = config_manager.get_settings_dir() / "defaults.json"
-    prefix_defaults_path = config_manager.get_settings_dir() / f"{config_manager.prefix}-defaults.json"
-
-    # Create settings directory if it doesn't exist
-    os.makedirs(config_manager.get_settings_dir(), exist_ok=True)
-
-    # Get current parameters from config
-    parameter_values = (
-        config.get('deployments', {})
-        .get(config_manager.stage_id, {})
-        .get('deploy', {})
-        .get('parameters', {})
-        .get('parameter_overrides', {})
-    )
-    atlantis_params = config.get('atlantis', {}).get('deploy', {}).get('parameters', {})
-
-    current_params = {
-        "atlantis": atlantis_params,
-        "parameter_overrides": parameter_values
-    }
-
-    # Possible defaults to save
-    possible_defaults = [
-        {'name': 'atlantis', 'params': ['region', 's3_bucket']},
-        {'name': 'parameter_overrides', 'params': ['RolePath', 'ServiceRolePath', 'PermissionsBoundaryArn', 'S3BucketNameOrgPrefix', 'ParameterStoreHierarchy']}
-    ]
-
-    # Save to defaults.json (ALL scope)
-    default_file_data = config_manager.read_defaults_file(defaults_path)
-    if default_file_data:
-        for section in possible_defaults:
-            section_name = section['name']
-            section_params = section['params']
-            curr_deploy_params_for_section = current_params.get(section_name, {})
-
-            for param in section_params:
-                default_param = param
-                param_is_not_set = ("" == default_file_data.get(section_name, {}).get(default_param, ""))
-
-                if param in curr_deploy_params_for_section and param_is_not_set:
-                    if curr_deploy_params_for_section[param]:
-                        if section_name not in default_file_data:
-                            default_file_data[section_name] = {}
-                        default_file_data[section_name][default_param] = curr_deploy_params_for_section[param]
-
-        config_manager.write_defaults_file(defaults_path, default_file_data)
-
-    # Save to prefix-defaults.json (prefix scope — includes role_arn)
-    prefix_possible_defaults = [
-        {'name': 'atlantis', 'params': ['region', 's3_bucket', 'role_arn']},
-        {'name': 'parameter_overrides', 'params': ['RolePath', 'ServiceRolePath', 'PermissionsBoundaryArn', 'S3BucketNameOrgPrefix', 'ParameterStoreHierarchy']}
-    ]
-
-    prefix_default_file_data = config_manager.read_defaults_file(prefix_defaults_path)
-    if prefix_default_file_data:
-        skip_params = set()  # Track params already saved to defaults.json
-        for section in possible_defaults:
-            for param in section['params']:
-                curr_val = current_params.get(section['name'], {}).get(param, '')
-                if curr_val and default_file_data and default_file_data.get(section['name'], {}).get(param, '') == curr_val:
-                    skip_params.add((section['name'], param))
-
-        for section in prefix_possible_defaults:
-            section_name = section['name']
-            section_params = section['params']
-            curr_deploy_params_for_section = current_params.get(section_name, {})
-
-            for param in section_params:
-                if (section_name, param) in skip_params:
-                    continue
-
-                default_param = param
-                if param == 'role_arn':
-                    if config_manager.infra_type == 'storage':
-                        default_param = 'StorageServiceRoleArn'
-                    elif config_manager.infra_type == 'pipeline':
-                        default_param = 'PipelineServiceRoleArn'
-
-                param_is_not_set = ("" == prefix_default_file_data.get(section_name, {}).get(default_param, ""))
-
-                if param in curr_deploy_params_for_section and param_is_not_set:
-                    if curr_deploy_params_for_section[param]:
-                        if section_name not in prefix_default_file_data:
-                            prefix_default_file_data[section_name] = {}
-                        prefix_default_file_data[section_name][default_param] = curr_deploy_params_for_section[param]
-
-        config_manager.write_defaults_file(prefix_defaults_path, prefix_default_file_data)
 
 
 def main():

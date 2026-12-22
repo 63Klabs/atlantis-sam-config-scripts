@@ -93,6 +93,8 @@ For usage info:
 ./cli/config.py -h
 ```
 
+The script reads the files in `defaults/` to pre-fill prompts and skeleton values, but it never writes to them, in any mode. It does not ask whether to save a value as a default. The administrator maintains the files in `defaults/`.
+
 The script warns when the Prefix, ProjectId, or StageId you use are longer than recommended. Long names can cause a deployment to fail later, when a resource name exceeds an AWS limit (for example, S3 bucket names must not exceed 63 characters and IAM role names must not exceed 64 characters). The recommended lengths are:
 
 | Value | Recommended maximum |
@@ -131,14 +133,24 @@ In interactive mode, values you type at the `Prefix`, `ProjectId`, and `StageId`
 
 ### Headless mode and the skeleton file
 
-With `--headless`, the `Prefix`, `ProjectId`, and `StageId` values in the skeleton file must match the `prefix`, `project_id`, and `stage_id` arguments. The arguments decide the samconfig and defaults file names, so a skeleton with different values would produce an inconsistent samconfig. When a value differs, the script exits with status 1 and prints the following on standard error, with one line for each value that differs. The values themselves are not printed.
+The skeleton file that `--skeleton` creates lists only the parameters the selected template declares. With `--headless`, a skeleton that holds any other parameter is rejected, because CloudFormation does not accept parameters a template does not declare. This can happen with a skeleton created before this check existed. The script exits with status 1 and prints the following on standard error, with one line for each undeclared parameter. The values are not printed.
+
+```text
+Error: validation failed:
+  Parameter 'DeployBucket' is not declared by the template.
+  Remove the undeclared parameters from the skeleton file, or rerun config.py with --skeleton to create a new one.
+```
+
+Undeclared parameters and values that break the template's constraints are reported together in one message. Nothing is written when this happens: no samconfig and no git commit, and `deploy.py` is not run. The skeleton file is kept so you can correct it or create a new one.
+
+With `--headless`, the `Prefix`, `ProjectId`, and `StageId` values in the skeleton file must match the `prefix`, `project_id`, and `stage_id` arguments. The arguments decide the samconfig file and stack names, so a skeleton with different values would produce an inconsistent samconfig. When a value differs, the script exits with status 1 and prints the following on standard error, with one line for each value that differs. The values themselves are not printed.
 
 ```text
 Error: skeleton file does not match the arguments:
   Parameter 'ProjectId' in the skeleton file does not match the project_id argument.
 ```
 
-Nothing is written when this happens: no samconfig, no defaults file, and no git commit. The skeleton file is kept so you can correct it or rerun with the right arguments.
+Nothing is written when this happens: no samconfig and no git commit. The skeleton file is kept so you can correct it or rerun with the right arguments.
 
 - Only the parameters that the template declares are compared.
 - A parameter that is missing or empty in the skeleton is not compared, so an empty `Prefix` is allowed (for example, for templates that permit one).
@@ -159,6 +171,14 @@ For usage info:
 ```
 
 The `prefix`, `project_id`, and `stage_id` arguments follow the same name rule as `config.py`: only lowercase letters, digits, and dashes, no leading dash, and not empty. See [Name rule for prefix, project_id, and stage_id](#name-rule-for-prefix-project_id-and-stage_id). A value that breaks the rule stops the script with exit status 1 before it pulls from git, signs in to AWS, or reads any samconfig. This applies with and without `--headless`.
+
+Templates that include modules from S3 (`AWS::Include` entries) are deployed through a CloudFormation change set. CloudFormation rejects parameters the template does not declare, so `deploy.py` does not send them. A samconfig written by an earlier version of `config.py` can contain such parameters. When any are left out, `deploy.py` prints a warning that names them (not their values) and gives the `config.py` command that removes them from the samconfig. The deployment continues.
+
+```text
+Warning: Parameters not declared by the template were not sent to CloudFormation: DeployBucket. To remove them from the samconfig, run ./cli/config.py pipeline acme myapp test
+```
+
+With `--headless`, the warning is a single `Warning:` line on standard error. `deploy.py` does not change the samconfig. Run the `config.py` command from the warning to remove the parameters. Templates deployed with `sam deploy` already ignore parameters they do not declare, so they show no warning.
 
 ## import.py
 
