@@ -855,7 +855,7 @@ def main():
         sys.exit(1)
     finally:
         print()
-        return success
+    return success
 
 if __name__ == '__main__':
-    main()
+    sys.exit(0 if main() else 1)
