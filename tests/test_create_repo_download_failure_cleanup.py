@@ -1,9 +1,11 @@
 """Tests for cleanup after a failure that follows GitHub repository creation.
 
 Covers ``RepositoryCreator.create_and_seed_repository()``: on the GitHub
-provider, a failure while creating branches, downloading or extracting the
-seed source, or seeding must run ``_handle_github_seeding_failure()`` exactly
-once, never touch ``codecommit_client``, and keep the original exit behavior.
+provider, a failure while creating branches or seeding (after the repository
+exists) must run ``_handle_github_seeding_failure()`` exactly once, never touch
+``codecommit_client``, and keep the original exit behavior. A failure while
+downloading or extracting the seed source now exits 1 before the repository is
+created, so no cleanup is offered.
 The CodeCommit path must keep its own delete-on-failure logic and must not
 offer the GitHub cleanup. Nothing here calls GitHub, AWS, or the network:
 the S3 client, ``GitHubUtils``, ``subprocess.run``, the prompt, ``Log``, and
@@ -24,6 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'cli'))
 
 import create_repo
 from create_repo import RepositoryCreator
+from tests.s3_fakes import get_object_serving_bytes
 
 
 REPO_NAME = "acme/test-repo"
@@ -90,110 +93,189 @@ def mocks():
         yield MagicMock(prompt=prompt, run=run, log=log, echo=echo, gh_utils=gh_utils)
 
 
+def _echoed_text(mocks):
+    """Join every argument passed to the mocked ``click.echo``.
+
+    Args:
+        mocks (MagicMock): The ``mocks`` fixture value.
+
+    Returns:
+        str: The echoed messages separated by newlines.
+
+    Example:
+        >>> text = _echoed_text(mocks)
+    """
+    return "\n".join(str(arg) for call in mocks.echo.call_args_list for arg in call.args)
+
+
 class TestGithubDownloadFailure:
-    """Download/extract failures on the GitHub path offer cleanup once."""
+    """Preparation failures on the GitHub path exit 1 before any repository exists.
 
-    def test_s3_403_runs_cleanup_handler_once_and_propagates(self, mocks):
-        """A 403 from S3 escapes the download step; cleanup runs once, error still propagates."""
-        creator = _make_creator()
-        creator.s3_client.download_file.side_effect = _client_error("403")
-        creator._handle_github_seeding_failure = MagicMock()
-        creator._create_dev_test_branches = MagicMock()
+    The source is downloaded and extracted before ``_create_repository()``, so
+    no repository exists to clean up: no prompt, no ``gh repo delete``, and no
+    call to ``_handle_github_seeding_failure()``.
+    """
 
-        with pytest.raises(botocore.exceptions.ClientError):
-            creator.create_and_seed_repository()
-
-        creator._handle_github_seeding_failure.assert_called_once_with()
+    @staticmethod
+    def _assert_no_repository_and_no_cleanup(creator, mocks):
+        """Assert that nothing was created, prompted, or deleted."""
+        creator._create_repository.assert_not_called()
+        creator._create_dev_test_branches.assert_not_called()
+        creator._handle_github_seeding_failure.assert_not_called()
         creator._merge_dev_to_test.assert_not_called()
+        mocks.prompt.assert_not_called()
+        mocks.run.assert_not_called()
         assert creator.codecommit_client.mock_calls == []
 
-    def test_s3_access_denied_exits_1_and_runs_cleanup_handler_once(self, mocks):
-        """AccessDenied leaves no zip, so extraction fails and exits 1; cleanup runs once."""
-        creator = _make_creator()
-        creator.s3_client.download_file.side_effect = _client_error("AccessDenied")
+    @staticmethod
+    def _github_creator(cleanup_on_failure=False):
+        """Build a GitHub creator whose cleanup handler and branch step are mocks."""
+        creator = _make_creator(cleanup_on_failure=cleanup_on_failure)
         creator._handle_github_seeding_failure = MagicMock()
+        creator._create_dev_test_branches = MagicMock()
+        return creator
+
+    def test_s3_403_exits_1_before_creation_with_no_cleanup(self, mocks):
+        """A 403 from S3 exits 1 with the 7.2 message; no repository, no cleanup."""
+        creator = self._github_creator()
+        creator.s3_client.get_object.side_effect = _client_error("403")
+
+        with pytest.raises(SystemExit) as exit_info:
+            creator.create_and_seed_repository()
+
+        assert exit_info.value.code == 1
+        echoed = _echoed_text(mocks)
+        assert "Could not download the source zip from S3 bucket 'invalid-bucket' (403)." in echoed
+        assert "No repository was created." in echoed
+        self._assert_no_repository_and_no_cleanup(creator, mocks)
+
+    def test_s3_access_denied_exits_1_before_creation_with_no_cleanup(self, mocks):
+        """AccessDenied exits 1 with the 7.2 message; no repository, no cleanup."""
+        creator = self._github_creator()
+        creator.s3_client.get_object.side_effect = _client_error("AccessDenied")
+
+        with pytest.raises(SystemExit) as exit_info:
+            creator.create_and_seed_repository()
+
+        assert exit_info.value.code == 1
+        echoed = _echoed_text(mocks)
+        assert "Could not download the source zip from S3 bucket 'invalid-bucket' (AccessDenied)." in echoed
+        assert "No repository was created." in echoed
+        self._assert_no_repository_and_no_cleanup(creator, mocks)
+
+    def test_connection_error_exits_1_before_creation_with_no_cleanup(self, mocks):
+        """A non-ClientError download failure exits 1 with the 7.3 message; no cleanup."""
+        creator = self._github_creator()
+        creator.s3_client.get_object.side_effect = RuntimeError("connection reset")
+
+        with pytest.raises(SystemExit) as exit_info:
+            creator.create_and_seed_repository()
+
+        assert exit_info.value.code == 1
+        echoed = _echoed_text(mocks)
+        assert "Could not download the source zip. Check logs for more information." in echoed
+        assert "No repository was created." in echoed
+        self._assert_no_repository_and_no_cleanup(creator, mocks)
+
+    def test_invalid_zip_exits_1_before_creation_with_no_cleanup(self, mocks):
+        """A corrupt zip fails extraction, exits 1 before creation, and offers no cleanup."""
+        creator = self._github_creator()
+        creator.s3_client.get_object.side_effect = get_object_serving_bytes(b"not a zip")
+
+        with pytest.raises(SystemExit) as exit_info:
+            creator.create_and_seed_repository()
+
+        assert exit_info.value.code == 1
+        echoed = _echoed_text(mocks)
+        assert "Error in download and extract process" in echoed
+        assert "No repository was created." in echoed
+        self._assert_no_repository_and_no_cleanup(creator, mocks)
+
+    def test_invalid_source_type_exits_1_before_creation_with_no_cleanup(self, mocks):
+        """The unsupported source type exit (code 1) happens before creation; no cleanup."""
+        creator = self._github_creator()
+        creator.source_type = 'bogus'
+
+        with pytest.raises(SystemExit) as exit_info:
+            creator.create_and_seed_repository()
+
+        assert exit_info.value.code == 1
+        assert "Invalid source type: bogus" in _echoed_text(mocks)
+        self._assert_no_repository_and_no_cleanup(creator, mocks)
+
+    def test_flag_path_does_not_delete_after_download_failure(self, mocks):
+        """With ``--cleanup-on-failure`` a download failure still deletes nothing."""
+        creator = _make_creator(cleanup_on_failure=True)
+        creator.s3_client.get_object.side_effect = _client_error("403")
         creator._create_dev_test_branches = MagicMock()
 
         with pytest.raises(SystemExit) as exit_info:
             creator.create_and_seed_repository()
 
         assert exit_info.value.code == 1
-        creator._handle_github_seeding_failure.assert_called_once_with()
+        creator._create_repository.assert_not_called()
+        mocks.prompt.assert_not_called()
+        mocks.run.assert_not_called()
         assert creator.codecommit_client.mock_calls == []
 
-    def test_invalid_zip_exits_1_and_runs_cleanup_handler_once(self, mocks):
-        """A corrupt zip fails extraction, exits 1, and offers cleanup once."""
-        creator = _make_creator()
 
-        def write_bad_zip(bucket, key, path):
-            Path(path).write_bytes(b"not a zip")
+class TestGithubCleanupAfterCreation:
+    """A failure after the repository exists keeps the GitHub prompt and delete.
 
-        creator.s3_client.download_file.side_effect = write_bad_zip
-        creator._handle_github_seeding_failure = MagicMock()
-        creator._create_dev_test_branches = MagicMock()
+    The preparation step is stubbed to succeed, then the branch step fails.
+    """
 
-        with pytest.raises(SystemExit) as exit_info:
-            creator.create_and_seed_repository()
+    @staticmethod
+    def _failing_after_creation_creator(tmp_path, cleanup_on_failure=False):
+        """Build a GitHub creator whose branch step exits 1 after creation."""
+        creator = _make_creator(cleanup_on_failure=cleanup_on_failure)
+        creator._download_and_extract = MagicMock(return_value=str(tmp_path))
+        creator._create_dev_test_branches = MagicMock(side_effect=SystemExit(1))
+        creator._seed_repository = MagicMock()
+        return creator
 
-        assert exit_info.value.code == 1
-        creator._handle_github_seeding_failure.assert_called_once_with()
-        assert creator.codecommit_client.mock_calls == []
-
-    def test_prompt_path_prompts_once_and_deletes_when_confirmed(self, mocks):
+    def test_prompt_path_prompts_once_and_deletes_when_confirmed(self, mocks, tmp_path):
         """Without the flag, the user is prompted once; 'y' runs ``gh repo delete``."""
         mocks.prompt.return_value = "y"
-        creator = _make_creator()
-        creator.s3_client.download_file.side_effect = _client_error("403")
-        creator._create_dev_test_branches = MagicMock()
+        creator = self._failing_after_creation_creator(tmp_path)
 
-        with pytest.raises(botocore.exceptions.ClientError):
+        with pytest.raises(SystemExit) as exit_info:
             creator.create_and_seed_repository()
 
+        assert exit_info.value.code == 1
+        creator._create_repository.assert_called_once()
+        creator._seed_repository.assert_not_called()
         mocks.prompt.assert_called_once()
         mocks.run.assert_called_once()
         assert mocks.run.call_args.args[0] == EXPECTED_DELETE_COMMAND
         assert creator.codecommit_client.mock_calls == []
 
-    def test_prompt_path_keeps_repository_when_declined(self, mocks):
+    def test_prompt_path_keeps_repository_when_declined(self, mocks, tmp_path):
         """Answering 'N' keeps the repository and still exits non-zero."""
         mocks.prompt.return_value = "N"
-        creator = _make_creator()
-        creator.s3_client.download_file.side_effect = _client_error("AccessDenied")
-        creator._create_dev_test_branches = MagicMock()
+        creator = self._failing_after_creation_creator(tmp_path)
 
         with pytest.raises(SystemExit) as exit_info:
             creator.create_and_seed_repository()
 
         assert exit_info.value.code == 1
+        creator._create_repository.assert_called_once()
         mocks.prompt.assert_called_once()
         mocks.run.assert_not_called()
 
-    def test_flag_path_deletes_without_prompt(self, mocks):
+    def test_flag_path_deletes_without_prompt(self, mocks, tmp_path):
         """With ``--cleanup-on-failure`` the repository is deleted once, no prompt."""
-        creator = _make_creator(cleanup_on_failure=True)
-        creator.s3_client.download_file.side_effect = _client_error("403")
-        creator._create_dev_test_branches = MagicMock()
+        creator = self._failing_after_creation_creator(tmp_path, cleanup_on_failure=True)
 
-        with pytest.raises(botocore.exceptions.ClientError):
+        with pytest.raises(SystemExit) as exit_info:
             creator.create_and_seed_repository()
 
+        assert exit_info.value.code == 1
+        creator._create_repository.assert_called_once()
         mocks.prompt.assert_not_called()
         mocks.run.assert_called_once()
         assert mocks.run.call_args.args[0] == EXPECTED_DELETE_COMMAND
         assert creator.codecommit_client.mock_calls == []
-
-    def test_invalid_source_type_exits_1_and_runs_cleanup_handler_once(self, mocks):
-        """The unsupported source type exit (code 1) also offers cleanup once."""
-        creator = _make_creator()
-        creator.source_type = 'bogus'
-        creator._handle_github_seeding_failure = MagicMock()
-        creator._create_dev_test_branches = MagicMock()
-
-        with pytest.raises(SystemExit) as exit_info:
-            creator.create_and_seed_repository()
-
-        assert exit_info.value.code == 1
-        creator._handle_github_seeding_failure.assert_called_once_with()
 
 
 class TestGithubOtherPostCreateFailures:
@@ -247,10 +329,11 @@ class TestGithubOtherPostCreateFailures:
         creator._handle_github_seeding_failure.assert_called_once_with()
         assert creator.codecommit_client.mock_calls == []
 
-    def test_branch_structure_failure_runs_cleanup_handler_once(self, mocks):
+    def test_branch_structure_failure_runs_cleanup_handler_once(self, mocks, tmp_path):
         """A branch structure failure exits 1 and offers cleanup once."""
         mocks.gh_utils.create_branch_structure.side_effect = RuntimeError("no branches")
         creator = _make_creator()
+        creator._download_and_extract = MagicMock(return_value=str(tmp_path))
         creator._handle_github_seeding_failure = MagicMock()
 
         with pytest.raises(SystemExit) as exit_info:
@@ -289,10 +372,10 @@ class TestGithubOtherPostCreateFailures:
 class TestCodeCommitUnchanged:
     """The CodeCommit path keeps its own delete-on-failure logic."""
 
-    def test_extract_failure_deletes_via_codecommit_and_skips_github_cleanup(self, mocks):
-        """AccessDenied then extraction failure deletes via CodeCommit and exits 1."""
+    def test_extract_failure_does_not_delete_and_skips_github_cleanup(self, mocks):
+        """AccessDenied exits 1 in the download step; no CodeCommit delete, no GitHub cleanup."""
         creator = _make_creator(provider="codecommit")
-        creator.s3_client.download_file.side_effect = _client_error("AccessDenied")
+        creator.s3_client.get_object.side_effect = _client_error("AccessDenied")
         creator._create_dev_test_branches = MagicMock()
         creator._handle_github_seeding_failure = MagicMock()
 
@@ -300,23 +383,22 @@ class TestCodeCommitUnchanged:
             creator.create_and_seed_repository()
 
         assert exit_info.value.code == 1
-        creator.codecommit_client.delete_repository.assert_called_once_with(
-            repositoryName=REPO_NAME
-        )
+        creator.codecommit_client.delete_repository.assert_not_called()
         creator._handle_github_seeding_failure.assert_not_called()
         mocks.prompt.assert_not_called()
         mocks.run.assert_not_called()
 
-    def test_download_403_propagates_without_github_cleanup(self, mocks):
-        """A 403 on CodeCommit propagates as before and offers no GitHub cleanup."""
+    def test_download_403_exits_1_without_github_cleanup(self, mocks):
+        """A 403 on CodeCommit exits 1 and offers no GitHub cleanup."""
         creator = _make_creator(provider="codecommit")
-        creator.s3_client.download_file.side_effect = _client_error("403")
+        creator.s3_client.get_object.side_effect = _client_error("403")
         creator._create_dev_test_branches = MagicMock()
         creator._handle_github_seeding_failure = MagicMock()
 
-        with pytest.raises(botocore.exceptions.ClientError):
+        with pytest.raises(SystemExit) as exit_info:
             creator.create_and_seed_repository()
 
+        assert exit_info.value.code == 1
         creator._handle_github_seeding_failure.assert_not_called()
         mocks.prompt.assert_not_called()
 

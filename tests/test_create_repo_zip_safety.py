@@ -73,6 +73,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'cli'))
 
 import create_repo
 from create_repo import RepositoryCreator
+from tests.s3_fakes import get_object_serving_bytes, get_object_serving_file
 
 
 REPO_NAME = "acme/test-repo"
@@ -326,8 +327,8 @@ def _dir_info(name: str) -> zipfile.ZipInfo:
 def _stub_download(creator: RepositoryCreator, zip_path) -> Iterator[None]:
     """Make the creator's download step copy ``zip_path`` into place.
 
-    For ``source_type == 's3'`` the S3 client's ``download_file`` copies the zip
-    and ``is_bucket_public`` returns ``False``. For ``'github'`` the
+    For ``source_type == 's3'`` the S3 client's ``get_object`` serves the zip
+    through a fake body and ``is_bucket_public`` returns ``False``. For ``'github'`` the
     ``GitHubUtils.download_zip_from_url`` attribute is patched to copy the zip.
     Works whether or not the ``mocks`` fixture has replaced ``GitHubUtils``.
 
@@ -344,15 +345,13 @@ def _stub_download(creator: RepositoryCreator, zip_path) -> Iterator[None]:
     """
     if creator.source_type == 's3':
         creator.is_bucket_public.return_value = False
-        creator.s3_client.download_file.side_effect = (
-            lambda bucket, key, dest: shutil.copyfile(zip_path, dest)
-        )
+        creator.s3_client.get_object.side_effect = get_object_serving_file(zip_path)
         yield
     else:
         with mock.patch.object(
             create_repo.GitHubUtils,
             "download_zip_from_url",
-            side_effect=lambda url, dest: shutil.copyfile(zip_path, dest),
+            side_effect=lambda url, dest, max_bytes=None: shutil.copyfile(zip_path, dest),
         ):
             yield
 
@@ -780,8 +779,8 @@ class TestFailurePath:
     Validates: Requirements 2.4, 2.5, 4.5
     """
 
-    def test_codecommit_deletes_repository_once(self, mocks, sandbox):
-        """CodeCommit: ``_delete_codecommit_repository`` is called exactly once."""
+    def test_codecommit_does_not_delete_repository(self, mocks, sandbox):
+        """CodeCommit: no repository exists during extraction, so none is deleted."""
         creator = _make_creator(provider="codecommit", source_type="s3")
         creator._delete_codecommit_repository = MagicMock()
         member, _target, _is_dir = _escaping_member(sandbox, "s3", "dotdot-file")
@@ -790,10 +789,7 @@ class TestFailurePath:
 
         problems = _run_extraction(creator, sandbox, zip_path, before)
 
-        assert creator._delete_codecommit_repository.call_count == 1, (
-            f"_delete_codecommit_repository called "
-            f"{creator._delete_codecommit_repository.call_count} times, expected 1"
-        )
+        creator._delete_codecommit_repository.assert_not_called()
         assert not problems, "; ".join(problems)
 
     def test_github_extraction_step_does_not_call_failure_handler(
@@ -813,10 +809,10 @@ class TestFailurePath:
         creator._delete_codecommit_repository.assert_not_called()
         assert not problems, "; ".join(problems)
 
-    def test_github_run_calls_handler_once_and_reraises_exit_1(
+    def test_github_run_exits_1_before_creation_without_handler_call(
         self, mocks, sandbox
     ):
-        """GitHub: ``create_and_seed_repository`` calls the handler once, re-raises exit 1."""
+        """GitHub: an extraction failure exits 1 before the repository exists; no handler call."""
         creator = _make_creator(provider="github", source_type="s3")
         creator._handle_github_seeding_failure = MagicMock()
         creator._seed_repository = MagicMock()
@@ -830,9 +826,11 @@ class TestFailurePath:
                 creator.create_and_seed_repository()
 
         assert exc_info.value.code == 1
-        creator._create_repository.assert_called_once()
-        creator._create_dev_test_branches.assert_called_once()
-        creator._handle_github_seeding_failure.assert_called_once()
+        creator._create_repository.assert_not_called()
+        creator._create_dev_test_branches.assert_not_called()
+        creator._handle_github_seeding_failure.assert_not_called()
+        mocks.prompt.assert_not_called()
+        mocks.run.assert_not_called()
         creator._seed_repository.assert_not_called()
         creator._merge_dev_to_test.assert_not_called()
         assert _describe_changes(before, sandbox.snapshot()) == []
@@ -1630,10 +1628,9 @@ class TestOtherFailuresUnchanged:
 
     The outcomes are the ones ``test_create_repo_tempdir_cleanup.py`` and
     ``test_create_repo_download_failure_cleanup.py`` check, observed on the
-    unfixed code: an invalid zip and ``AccessDenied`` print the generic message
-    and exit 1, while a 403 from ``download_file`` is raised before the
-    extraction ``try`` block, so it propagates as a ``ClientError`` with no
-    generic message and no CodeCommit deletion from this step.
+    unfixed code: an invalid zip prints the generic message and exits 1, while
+    ``AccessDenied`` and a 403 from ``get_object`` print the S3 download message
+    and exit 1. No failure here deletes a CodeCommit repository.
 
     Validates: Requirements 3.5, 3.6, 4.9
     """
@@ -1648,12 +1645,8 @@ class TestOtherFailuresUnchanged:
         ), logged
         assert not any("Unsafe source zip" in text for text in echoed + logged)
         assert not sandbox.work.exists(), "temp dir leaked"
-        if provider == "codecommit":
-            creator.codecommit_client.delete_repository.assert_called_once_with(
-                repositoryName=REPO_NAME
-            )
-        else:
-            creator.codecommit_client.delete_repository.assert_not_called()
+        creator.codecommit_client.delete_repository.assert_not_called()
+        if provider != "codecommit":
             mocks.prompt.assert_not_called()
             mocks.run.assert_not_called()
 
@@ -1661,11 +1654,9 @@ class TestOtherFailuresUnchanged:
     def test_invalid_s3_zip_prints_generic_message_and_exits_1(
         self, mocks, sandbox, provider
     ):
-        """A corrupt S3 zip: generic message, CodeCommit repository deleted, exit 1."""
+        """A corrupt S3 zip: generic message, no repository deleted, exit 1."""
         creator = _make_creator(provider=provider, source_type="s3")
-        creator.s3_client.download_file.side_effect = (
-            lambda bucket, key, path: Path(path).write_bytes(b"not a zip")
-        )
+        creator.s3_client.get_object.side_effect = get_object_serving_bytes(b"not a zip")
 
         with pytest.raises(SystemExit) as exit_info:
             creator._download_and_extract()
@@ -1677,7 +1668,7 @@ class TestOtherFailuresUnchanged:
     def test_invalid_github_zip_prints_generic_message_and_exits_1(
         self, mocks, sandbox, provider
     ):
-        """A corrupt GitHub zip: generic message, CodeCommit repository deleted, exit 1."""
+        """A corrupt GitHub zip: generic message, no repository deleted, exit 1."""
         creator = _make_creator(provider=provider, source_type="github")
         bad_zip = sandbox.inputs / "bad.zip"
         bad_zip.write_bytes(b"not a zip")
@@ -1690,56 +1681,67 @@ class TestOtherFailuresUnchanged:
         self._assert_generic_failure(mocks, creator, sandbox, provider)
 
     @pytest.mark.parametrize("provider", ["github", "codecommit"])
-    def test_access_denied_prints_access_message_then_generic_and_exits_1(
+    def test_access_denied_prints_download_message_and_exits_1(
         self, mocks, sandbox, provider
     ):
-        """AccessDenied leaves no zip: access message, generic message, delete, exit 1."""
+        """AccessDenied: one 7.2 message with the access hint, no generic message, exit 1."""
         creator = _make_creator(provider=provider, source_type="s3")
-        creator.s3_client.download_file.side_effect = _client_error("AccessDenied")
+        creator.s3_client.get_object.side_effect = _client_error("AccessDenied")
 
         with pytest.raises(SystemExit) as exit_info:
             creator._download_and_extract()
 
         assert exit_info.value.code == 1
         echoed, _logged = _echoed_and_logged(mocks)
-        assert any("Access denied when using authenticated access" in text
-                   for text in echoed), echoed
-        self._assert_generic_failure(mocks, creator, sandbox, provider)
+        assert any(
+            "Could not download the source zip from S3 bucket 'invalid-bucket' "
+            "(AccessDenied). Access denied when using authenticated access"
+            in text and "No repository was created." in text
+            for text in echoed), echoed
+        assert not any(GENERIC_FAILURE_TEXT in text for text in echoed + _logged)
+        assert not sandbox.work.exists(), "temp dir leaked"
+        creator.codecommit_client.delete_repository.assert_not_called()
+        mocks.prompt.assert_not_called()
+        mocks.run.assert_not_called()
 
     @pytest.mark.parametrize("provider", ["github", "codecommit"])
-    def test_s3_403_propagates_without_generic_message_or_deletion(
+    def test_s3_403_exits_1_without_generic_message_or_deletion(
         self, mocks, sandbox, provider
     ):
-        """A 403 escapes the extraction ``try``: ``ClientError``, no generic message, temp dir removed."""
+        """A 403 prints the 7.2 message and exits 1: no generic message, temp dir removed."""
         creator = _make_creator(provider=provider, source_type="s3")
-        creator.s3_client.download_file.side_effect = _client_error("403")
+        creator.s3_client.get_object.side_effect = _client_error("403")
 
-        with pytest.raises(botocore.exceptions.ClientError):
+        with pytest.raises(SystemExit) as exit_info:
             creator._download_and_extract()
 
+        assert exit_info.value.code == 1
         echoed, logged = _echoed_and_logged(mocks)
+        assert any(
+            "Could not download the source zip from S3 bucket 'invalid-bucket' (403)."
+            in text and "No repository was created." in text
+            for text in echoed), echoed
         assert not any(GENERIC_FAILURE_TEXT in text for text in echoed + logged)
         assert not sandbox.work.exists(), "temp dir leaked"
         creator.codecommit_client.delete_repository.assert_not_called()
         mocks.prompt.assert_not_called()
         mocks.run.assert_not_called()
 
-    def test_github_run_offers_cleanup_once_for_each_failure(self, mocks, sandbox):
-        """Through ``create_and_seed_repository`` the GitHub handler runs once per failure."""
+    def test_github_run_offers_no_cleanup_for_each_failure(self, mocks, sandbox):
+        """Through ``create_and_seed_repository`` a download failure offers no cleanup."""
         failures = [
             ("invalid zip", None, SystemExit),
             ("AccessDenied", _client_error("AccessDenied"), SystemExit),
-            ("403", _client_error("403"), botocore.exceptions.ClientError),
+            ("403", _client_error("403"), SystemExit),
         ]
         for label, error, expected in failures:
             creator = _make_creator(provider="github", source_type="s3")
             creator._handle_github_seeding_failure = MagicMock()
             if error is None:
-                creator.s3_client.download_file.side_effect = (
-                    lambda bucket, key, path: Path(path).write_bytes(b"not a zip")
-                )
+                creator.s3_client.get_object.side_effect = get_object_serving_bytes(
+                    b"not a zip")
             else:
-                creator.s3_client.download_file.side_effect = error
+                creator.s3_client.get_object.side_effect = error
             # The sandbox ``work`` directory is removed by each failed run.
             sandbox.work.mkdir(parents=True, exist_ok=True)
 
@@ -1748,8 +1750,11 @@ class TestOtherFailuresUnchanged:
 
             if expected is SystemExit:
                 assert exc_info.value.code == 1, label
-            creator._handle_github_seeding_failure.assert_called_once_with()
+            creator._handle_github_seeding_failure.assert_not_called()
+            creator._create_repository.assert_not_called()
             creator.codecommit_client.delete_repository.assert_not_called()
+            mocks.prompt.assert_not_called()
+            mocks.run.assert_not_called()
             assert not sandbox.work.exists(), f"{label}: temp dir leaked"
 
 
@@ -1794,15 +1799,15 @@ class TestFlowUnchanged:
 
     @pytest.mark.parametrize("provider", ["github", "codecommit"])
     def test_steps_run_in_order_and_seed_gets_the_extracted_dir(self, mocks, provider):
-        """Create, branches, download and extract, then seed (with the extracted dir)."""
+        """Download and extract, then create, branches, then seed (with the extracted dir)."""
         creator, order, seeded = self._recording_creator(provider)
 
         creator.create_and_seed_repository()
 
         assert order == [
+            "_download_and_extract",
             "_create_repository",
             "_create_dev_test_branches",
-            "_download_and_extract",
             "_seed_repository",
         ]
         assert seeded == ["/tmp/seed-dir"]

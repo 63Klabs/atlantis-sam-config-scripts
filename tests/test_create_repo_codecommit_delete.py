@@ -24,6 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'cli'))
 
 import create_repo
 from create_repo import RepositoryCreator
+from tests.s3_fakes import get_object_serving_bytes
 
 
 REPO_NAME = "acme-test-repo"
@@ -221,21 +222,20 @@ class TestCallSitesWithFailingDelete:
         creator.codecommit_client.delete_repository.assert_called_once_with(repositoryName=REPO_NAME)
         self._assert_original_before_delete_message(mocks.echo, "Error creating branch structure")
 
-    def test_download_and_extract_failure(self, mocks, tmp_path):
+    def test_download_and_extract_failure_does_not_delete(self, mocks, tmp_path):
         creator = _make_creator()
 
-        def write_bad_zip(bucket, key, path):
-            Path(path).write_bytes(b"not a zip")
-
-        creator.s3_client.download_file.side_effect = write_bad_zip
+        creator.s3_client.get_object.side_effect = get_object_serving_bytes(b"not a zip")
         creator.codecommit_client.delete_repository.side_effect = _client_error("AccessDeniedException")
 
         with pytest.raises(SystemExit) as exit_info:
             creator._download_and_extract_into(str(tmp_path))
 
         assert exit_info.value.code == 1
-        creator.codecommit_client.delete_repository.assert_called_once_with(repositoryName=REPO_NAME)
-        self._assert_original_before_delete_message(mocks.echo, "Error in download and extract process")
+        creator.codecommit_client.delete_repository.assert_not_called()
+        lines = _echoed(mocks.echo)
+        assert any("Error in download and extract process" in line for line in lines)
+        assert not any("Failed to delete repository" in line for line in lines)
 
     def test_file_collection_failure(self, mocks, tmp_path):
         (tmp_path / "README.md").write_text("hi")
@@ -299,10 +299,7 @@ class TestGithubNeverUsesCodecommit:
     def test_download_failure_on_github(self, mocks, tmp_path):
         creator = _make_creator(provider="github")
 
-        def write_bad_zip(bucket, key, path):
-            Path(path).write_bytes(b"not a zip")
-
-        creator.s3_client.download_file.side_effect = write_bad_zip
+        creator.s3_client.get_object.side_effect = get_object_serving_bytes(b"not a zip")
 
         with pytest.raises(SystemExit) as exit_info:
             creator._download_and_extract_into(str(tmp_path))

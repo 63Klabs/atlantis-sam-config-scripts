@@ -16,6 +16,7 @@ Nothing here calls GitHub, AWS, or the network: the S3 client, ``GitHubUtils``,
 Feature: issue-creating-github-repository-error-getting
 """
 
+import io
 import sys
 import zipfile
 from pathlib import Path
@@ -29,6 +30,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'cli'))
 
 import create_repo
 from create_repo import RepositoryCreator
+from tests.s3_fakes import get_object_serving_bytes
 
 
 REPO_NAME = "acme/test-repo"
@@ -71,16 +73,18 @@ def _make_creator(provider="github", source_type="s3"):
     return creator
 
 
-def _write_valid_zip(path):
-    """Write a small valid zip file at ``path``."""
-    with zipfile.ZipFile(path, 'w') as zip_file:
+def _serve_valid_zip():
+    """Build a ``get_object`` side effect that serves a small valid zip."""
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, 'w') as zip_file:
         zip_file.writestr("template.yml", "Resources: {}\n")
         zip_file.writestr("src/app.py", "print('hi')\n")
+    return get_object_serving_bytes(buffer.getvalue())
 
 
-def _write_bad_zip(path):
-    """Write bytes that are not a zip file at ``path``."""
-    Path(path).write_bytes(b"not a zip")
+def _serve_bad_zip():
+    """Build a ``get_object`` side effect that serves bytes that are not a zip."""
+    return get_object_serving_bytes(b"not a zip")
 
 
 def _client_error(code):
@@ -134,32 +138,35 @@ def _assert_all_removed(paths):
 class TestDownloadAndExtractCleanup:
     """``_download_and_extract`` removes its temp dir on failure, hands it off on success."""
 
-    def test_s3_403_removes_temp_dir_and_propagates(self, mocks, temp_dirs):
-        """A 403 from S3 escapes the download step and the temp dir is removed."""
+    def test_s3_403_removes_temp_dir_and_exits_1(self, mocks, temp_dirs):
+        """A 403 from S3 exits 1 in the download step and the temp dir is removed."""
         creator = _make_creator()
-        creator.s3_client.download_file.side_effect = _client_error("403")
+        creator.s3_client.get_object.side_effect = _client_error("403")
 
-        with pytest.raises(botocore.exceptions.ClientError):
+        with pytest.raises(SystemExit) as exit_info:
             creator._download_and_extract()
+
+        assert exit_info.value.code == 1
 
         assert len(temp_dirs) == 1
         _assert_all_removed(temp_dirs)
 
     def test_github_download_failure_removes_temp_dir(self, mocks, temp_dirs):
-        """A failed GitHub zip download removes the temp dir and propagates."""
+        """A failed GitHub zip download exits 1 and the temp dir is removed."""
         creator = _make_creator(source_type='github')
         mocks.gh_utils.download_zip_from_url.side_effect = RuntimeError("network down")
 
-        with pytest.raises(RuntimeError, match="network down"):
+        with pytest.raises(SystemExit) as exit_info:
             creator._download_and_extract()
+
+        assert exit_info.value.code == 1
 
         _assert_all_removed(temp_dirs)
 
     def test_bad_zip_removes_temp_dir_and_exits_1(self, mocks, temp_dirs):
         """A corrupt zip fails extraction, exits 1, and the temp dir is removed."""
         creator = _make_creator()
-        creator.s3_client.download_file.side_effect = \
-            lambda bucket, key, path: _write_bad_zip(path)
+        creator.s3_client.get_object.side_effect = _serve_bad_zip()
 
         with pytest.raises(SystemExit) as exit_info:
             creator._download_and_extract()
@@ -170,7 +177,7 @@ class TestDownloadAndExtractCleanup:
     def test_access_denied_removes_temp_dir_and_exits_1(self, mocks, temp_dirs):
         """AccessDenied leaves no zip, extraction fails, exits 1, temp dir is removed."""
         creator = _make_creator()
-        creator.s3_client.download_file.side_effect = _client_error("AccessDenied")
+        creator.s3_client.get_object.side_effect = _client_error("AccessDenied")
 
         with pytest.raises(SystemExit) as exit_info:
             creator._download_and_extract()
@@ -188,39 +195,35 @@ class TestDownloadAndExtractCleanup:
         assert exit_info.value.code == 1
         _assert_all_removed(temp_dirs)
 
-    def test_codecommit_bad_zip_deletes_repository_and_removes_temp_dir(self, mocks, temp_dirs):
-        """CodeCommit keeps its delete-on-failure behavior and the temp dir is removed."""
+    def test_codecommit_bad_zip_does_not_delete_repository_and_removes_temp_dir(self, mocks, temp_dirs):
+        """No repository exists during extraction, so none is deleted; the temp dir is removed."""
         creator = _make_creator(provider='codecommit')
-        creator.s3_client.download_file.side_effect = \
-            lambda bucket, key, path: _write_bad_zip(path)
+        creator.s3_client.get_object.side_effect = _serve_bad_zip()
 
         with pytest.raises(SystemExit) as exit_info:
             creator._download_and_extract()
 
         assert exit_info.value.code == 1
-        creator.codecommit_client.delete_repository.assert_called_once_with(
-            repositoryName=REPO_NAME)
+        creator.codecommit_client.delete_repository.assert_not_called()
         _assert_all_removed(temp_dirs)
 
     def test_codecommit_delete_failure_still_removes_temp_dir(self, mocks, temp_dirs):
-        """If deleting the CodeCommit repo raises, the helper absorbs it: exit 1 and the temp dir is still removed."""
+        """A failing CodeCommit delete is never reached: exit 1, no delete call, temp dir removed."""
         creator = _make_creator(provider='codecommit')
-        creator.s3_client.download_file.side_effect = \
-            lambda bucket, key, path: _write_bad_zip(path)
+        creator.s3_client.get_object.side_effect = _serve_bad_zip()
         creator.codecommit_client.delete_repository.side_effect = RuntimeError("delete failed")
 
         with pytest.raises(SystemExit) as exit_info:
             creator._download_and_extract()
 
         assert exit_info.value.code == 1
-
+        creator.codecommit_client.delete_repository.assert_not_called()
         _assert_all_removed(temp_dirs)
 
     def test_success_hands_off_temp_dir_with_extracted_files(self, mocks, temp_dirs):
         """On success the directory is kept for the caller and holds the extracted files."""
         creator = _make_creator()
-        creator.s3_client.download_file.side_effect = \
-            lambda bucket, key, path: _write_valid_zip(path)
+        creator.s3_client.get_object.side_effect = _serve_valid_zip()
 
         result = creator._download_and_extract()
 
@@ -234,8 +237,7 @@ class TestSeedingCleanup:
 
     def _github_creator(self):
         creator = _make_creator()
-        creator.s3_client.download_file.side_effect = \
-            lambda bucket, key, path: _write_valid_zip(path)
+        creator.s3_client.get_object.side_effect = _serve_valid_zip()
         return creator
 
     def test_github_seeding_failure_removes_extract_and_clone_dirs(self, mocks, temp_dirs):
@@ -297,10 +299,12 @@ class TestSeedingCleanup:
     def test_github_download_failure_removes_temp_dir(self, mocks, temp_dirs):
         """A failed download inside the full flow leaves nothing behind."""
         creator = _make_creator()
-        creator.s3_client.download_file.side_effect = _client_error("403")
+        creator.s3_client.get_object.side_effect = _client_error("403")
 
-        with pytest.raises(botocore.exceptions.ClientError):
+        with pytest.raises(SystemExit) as exit_info:
             creator.create_and_seed_repository()
+
+        assert exit_info.value.code == 1
 
         _assert_all_removed(temp_dirs)
 
@@ -351,8 +355,7 @@ class TestSeedingCleanup:
     def test_codecommit_seeding_failure_removes_temp_dir_and_deletes_repository(self, mocks, temp_dirs):
         """CodeCommit keeps its delete-on-failure logic; the extracted dir is removed."""
         creator = _make_creator(provider='codecommit')
-        creator.s3_client.download_file.side_effect = \
-            lambda bucket, key, path: _write_valid_zip(path)
+        creator.s3_client.get_object.side_effect = _serve_valid_zip()
         creator.codecommit_client.exceptions.BranchDoesNotExistException = type(
             "BranchDoesNotExistException", (Exception,), {})
         creator.codecommit_client.get_branch.side_effect = RuntimeError("down")
@@ -370,8 +373,7 @@ class TestSeedingCleanup:
     def test_codecommit_success_removes_temp_dir_and_merges(self, mocks, temp_dirs):
         """CodeCommit success removes the extracted dir and still merges server-side."""
         creator = _make_creator(provider='codecommit')
-        creator.s3_client.download_file.side_effect = \
-            lambda bucket, key, path: _write_valid_zip(path)
+        creator.s3_client.get_object.side_effect = _serve_valid_zip()
         creator.codecommit_client.exceptions.BranchDoesNotExistException = type(
             "BranchDoesNotExistException", (Exception,), {})
         creator.codecommit_client.get_branch.return_value = {'branch': {'commitId': 'abc'}}
@@ -404,23 +406,21 @@ class TestCleanupFailureDoesNotMaskError:
 
         rmtree.assert_not_called()
 
-    def test_download_failure_original_error_survives_cleanup_failure(self, mocks, temp_dirs):
-        """The S3 error propagates unchanged when removing the temp dir also fails."""
+    def test_download_failure_exit_code_survives_cleanup_failure(self, mocks, temp_dirs):
+        """The S3 failure still exits 1 when removing the temp dir also fails."""
         creator = _make_creator()
-        original = _client_error("403")
-        creator.s3_client.download_file.side_effect = original
+        creator.s3_client.get_object.side_effect = _client_error("403")
 
         with mock.patch.object(create_repo.shutil, "rmtree", side_effect=OSError("rm failed")):
-            with pytest.raises(botocore.exceptions.ClientError) as error_info:
+            with pytest.raises(SystemExit) as exit_info:
                 creator._download_and_extract()
 
-        assert error_info.value is original
+        assert exit_info.value.code == 1
 
     def test_bad_zip_exit_code_survives_cleanup_failure(self, mocks, temp_dirs):
         """The extract failure still exits 1 when removing the temp dir fails."""
         creator = _make_creator()
-        creator.s3_client.download_file.side_effect = \
-            lambda bucket, key, path: _write_bad_zip(path)
+        creator.s3_client.get_object.side_effect = _serve_bad_zip()
 
         with mock.patch.object(create_repo.shutil, "rmtree", side_effect=OSError("rm failed")):
             with pytest.raises(SystemExit) as exit_info:
@@ -431,8 +431,7 @@ class TestCleanupFailureDoesNotMaskError:
     def test_seeding_failure_exit_code_survives_cleanup_failure(self, mocks, temp_dirs):
         """A GitHub seeding failure still exits 1 when every removal fails."""
         creator = _make_creator()
-        creator.s3_client.download_file.side_effect = \
-            lambda bucket, key, path: _write_valid_zip(path)
+        creator.s3_client.get_object.side_effect = _serve_valid_zip()
         mocks.gh_utils.create_init_commit.side_effect = RuntimeError("push failed")
 
         with mock.patch.object(create_repo.shutil, "rmtree", side_effect=OSError("rm failed")):

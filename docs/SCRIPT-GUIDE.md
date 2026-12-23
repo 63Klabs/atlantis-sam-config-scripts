@@ -81,7 +81,35 @@ For usage info:
 
 > **Warning**: URLs and locations you give the scripts (`--source`, `updates.source`, template locations) are printed and written to `cli/logs/`. CI systems keep console output. Do not put tokens, passwords, or access keys in a URL. Use your AWS CLI profile for `s3://` locations and your GitHub CLI login for GitHub.
 
-If a source zip contains a path that resolves outside the extraction directory, the script rejects the zip, reports the offending path, and exits with status 1. Nothing is seeded. The repository is created before the zip is checked, so a CodeCommit repository created for the run is deleted. A GitHub repository is kept unless you answer `y` to the "Delete repository? (y/N)" prompt or run the script with `--cleanup-on-failure`.
+The script downloads and checks the source zip before it creates the repository. If the source cannot be downloaded, exceeds a limit, or contains a path that resolves outside the extraction directory, the script reports the problem and exits with status 1, and no repository is created. If a later step fails (creating the branches or seeding), a CodeCommit repository created for the run is deleted, and a GitHub repository is kept unless you answer `y` to the "Delete repository? (y/N)" prompt or run the script with `--cleanup-on-failure`.
+
+### Source zip limits
+
+| Limit | Default | Setting |
+|-------|---------|---------|
+| Entries in the zip | 10,000 | `max_members` |
+| Uncompressed size of one entry | 25 MiB (26,214,400 bytes) | `max_member_bytes` |
+| Uncompressed size of all entries | 250 MiB (262,144,000 bytes) | `max_total_bytes` |
+
+Every entry counts, including directory entries and entries with the same name. Sizes are read from the zip's directory before any file is written. The download itself stops once it is larger than `max_total_bytes` plus 16 MiB.
+
+To raise a limit, add `repositories.source_limits` to `defaults/settings.json`. Keys you leave out keep their defaults. Values must be whole numbers greater than 0. An unknown key or an invalid value stops the script with exit status 1.
+
+```json
+{
+    "repositories": {
+        "provider": "codecommit",
+        "source_limits": {
+            "max_members": 20000,
+            "max_total_bytes": 524288000
+        }
+    }
+}
+```
+
+### Pinning an S3 object version
+
+An `s3://` source may end with `?versionId=<version>`, for example `--source s3://my-bucket/starters/app.zip?versionId=3HL4kqtJlcpXroDTDmJ.rmSpXd3dIbrHY`. The script downloads that version. This needs `s3:GetObjectVersion` on the object. For a public bucket, the bucket policy must grant `s3:GetObjectVersion`.
 
 ## config.py
 

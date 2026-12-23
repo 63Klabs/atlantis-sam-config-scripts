@@ -29,6 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'cli'))
 
 import create_repo
 from create_repo import RepositoryCreator
+from tests.s3_fakes import get_object_serving_file
 
 
 # PNG signature plus bytes that are not valid UTF-8 (0xFF, 0xFE) and a NUL.
@@ -203,12 +204,10 @@ def _build_extraction_creator(source_type: str, zip_path: Path) -> RepositoryCre
     if source_type == 's3':
         creator.source = 's3://bucket/starter.zip'
 
-        def copy_zip(bucket, key, path):
-            shutil.copyfile(zip_path, path)
 
         creator.s3_client = MagicMock()
         creator.s3_client_anonymous = MagicMock()
-        creator.s3_client.download_file.side_effect = copy_zip
+        creator.s3_client.get_object.side_effect = get_object_serving_file(zip_path)
         creator.is_bucket_public = MagicMock(return_value=False)
     else:
         creator.source = 'https://github.com/acme/starter'
@@ -248,7 +247,7 @@ class TestDownloadAndExtractBytes:
             write_text_calls.append(self.name)
             raise AssertionError('write_text must not be used')
 
-        def copy_github_zip(url, path):
+        def copy_github_zip(url, path, max_bytes=None):
             shutil.copyfile(zip_path, path)
 
         exit_code = None
@@ -430,7 +429,7 @@ class TestExtractionPreservation:
         (out_dir / 'existing.txt').write_bytes(b'old content\n')
         creator = _build_extraction_creator(source_type, zip_path)
 
-        def copy_github_zip(url, path):
+        def copy_github_zip(url, path, max_bytes=None):
             shutil.copyfile(zip_path, path)
 
         with mock.patch.object(create_repo, 'Log'), \
@@ -554,7 +553,7 @@ class TestDownloadAndExtractProperties:
                 out_dir.mkdir()
                 creator = _build_extraction_creator(source_type, zip_path)
 
-                def copy_github_zip(url, path, zip_path=zip_path):
+                def copy_github_zip(url, path, max_bytes=None, zip_path=zip_path):
                     shutil.copyfile(zip_path, path)
 
                 with mock.patch.object(create_repo, 'Log'), \

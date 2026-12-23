@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 
-VERSION = "v0.3.0/2026-12-21"
+VERSION = "v0.4.0/2026-12-23"
 # Created by Chad Kluck with AI assistance from Amazon Q Developer
 # GitHub Copilot assisted with GitHub operations and color formats of output and prompts
 
@@ -21,7 +21,8 @@ import shutil
 import subprocess
 from pathlib import Path
 from typing import Optional, List, Dict, Union
-from urllib.parse import urlparse
+from types import MappingProxyType
+from urllib.parse import urlparse, parse_qs
 
 import boto3
 import botocore
@@ -32,7 +33,7 @@ from lib.aws_session import AWSSessionManager, TokenRetrievalError
 from lib.logger import ScriptLogger, Log, ConsoleAndLog
 from lib.tools import Colorize
 from lib.atlantis import FileNameListUtils, DefaultsLoader, TagUtils
-from lib.gh_utils import GitHubUtils
+from lib.gh_utils import GitHubUtils, DownloadSizeExceededError
 from lib.gitops import Git
 
 if sys.version_info[0] < 3:
@@ -44,6 +45,72 @@ ScriptLogger.setup('create_repo')
 
 SETTINGS_DIR = "defaults"
 VALID_PROVIDERS = ['codecommit', 'github']
+
+# Default limits for a source zip, checked against its central directory
+# before anything is extracted.
+SOURCE_ZIP_MAX_MEMBERS = 10_000
+SOURCE_ZIP_MAX_MEMBER_BYTES = 25 * 1024 * 1024
+SOURCE_ZIP_MAX_TOTAL_BYTES = 250 * 1024 * 1024
+# Extra bytes allowed on the download beyond the total uncompressed limit
+SOURCE_ZIP_DOWNLOAD_MARGIN_BYTES = 16 * 1024 * 1024
+
+SOURCE_LIMITS_SETTING = "repositories.source_limits"
+
+# Settings key -> default, in the order _check_zip_limits() and the
+# settings validation use them
+DEFAULT_SOURCE_LIMITS = MappingProxyType({
+    "max_members": SOURCE_ZIP_MAX_MEMBERS,
+    "max_member_bytes": SOURCE_ZIP_MAX_MEMBER_BYTES,
+    "max_total_bytes": SOURCE_ZIP_MAX_TOTAL_BYTES,
+})
+
+REPOSITORY_DESCRIPTION_MAX_LENGTH = 200
+_S3_DOWNLOAD_CHUNK_BYTES = 64 * 1024
+
+# The redaction helpers below are a deliberate copy of the ones in
+# cli/update.py. Moving them to cli/lib/ would change update.py and every
+# file that imports them, which is out of scope for this change. Keep the
+# patterns in step with update.py if either copy changes.
+REDACTED_TEXT = "***"
+
+# scheme://user:password@host -> scheme://***@host
+_URL_USERINFO_PATTERN = re.compile(r"(?P<scheme>\b[a-zA-Z][a-zA-Z0-9+.\-]*://)[^/\s@]+@")
+
+# ?X-Amz-Signature=..., &access_token=..., &api_key=... -> value replaced
+_SENSITIVE_QUERY_PATTERN = re.compile(
+    r"(?P<key>[?&][^=&\s]*(?:token|signature|secret|password|credential|auth|key)[^=&\s]*=)"
+    r"[^&\s'\"]+",
+    re.IGNORECASE,
+)
+
+# AWS access key IDs, GitHub tokens, and bearer tokens
+_TOKEN_PATTERN = re.compile(
+    r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"
+    r"|\bgh[pousr]_[A-Za-z0-9]{20,}\b"
+    r"|\bgithub_pat_[A-Za-z0-9_]{20,}\b"
+    r"|(?<=\bBearer )[A-Za-z0-9._~+/=\-]+",
+    re.IGNORECASE,
+)
+
+
+def _redact(text: str) -> str:
+    """Remove credentials, tokens, and credential-bearing URL parts from text.
+
+    Args:
+        text: A message, traceback, or argument list that may contain secrets.
+
+    Returns:
+        The text with URL user info, sensitive query parameter values, AWS
+        access key IDs, GitHub tokens, and bearer tokens replaced by
+        ``REDACTED_TEXT``. Text without such values is returned unchanged.
+
+    Example:
+        >>> _redact("Not Found for url: https://u:p@github.com/o/r.zip?token=abc")
+        'Not Found for url: https://***@github.com/o/r.zip?token=***'
+    """
+    text = _URL_USERINFO_PATTERN.sub(rf"\g<scheme>{REDACTED_TEXT}@", text)
+    text = _SENSITIVE_QUERY_PATTERN.sub(rf"\g<key>{REDACTED_TEXT}", text)
+    return _TOKEN_PATTERN.sub(REDACTED_TEXT, text)
 
 
 def should_merge_test(source: Optional[str], skip_test_merge: bool) -> bool:
@@ -131,7 +198,95 @@ class UnsafeZipMemberError(ValueError):
     """
 
 
+class ZipLimitExceededError(ValueError):
+    """Raised when a source zip's central directory exceeds an effective limit.
+
+    The message names the measured value, the limit, and the settings key
+    that raises it. A member name in the message is already escaped, so the
+    message is safe to print or log as is. It never contains the source
+    location.
+
+    Example:
+        >>> raise ZipLimitExceededError(
+        ...     "zip has 10001 entries; the limit is 10000 "
+        ...     "(repositories.source_limits.max_members)")
+        Traceback (most recent call last):
+        ...
+        ZipLimitExceededError: zip has 10001 entries; the limit is 10000 (repositories.source_limits.max_members)
+    """
+
+
+def _resolve_source_limits(settings: Dict) -> Dict[str, int]:
+    """Validate ``repositories.source_limits`` and return the effective limits.
+
+    Missing settings use the defaults in ``DEFAULT_SOURCE_LIMITS``. A partial
+    override keeps the defaults for the keys it leaves out. There is no upper
+    bound. Only the first problem is reported: unknown keys first (in the
+    object's key order), then bad values in ``DEFAULT_SOURCE_LIMITS`` order.
+    The message never echoes the bad value.
+
+    Args:
+        settings (Dict): The loaded settings (``defaults/settings.json``).
+
+    Returns:
+        Dict[str, int]: A new dict with the keys ``max_members``,
+            ``max_member_bytes``, and ``max_total_bytes``.
+            ``DEFAULT_SOURCE_LIMITS`` is not changed.
+
+    Raises:
+        ValueError: When ``repositories`` or ``repositories.source_limits`` is
+            not an object, when ``source_limits`` has an unknown key, or when
+            a value is a ``bool``, not an ``int``, or 0 or less. The message
+            is one line, ready to print.
+
+    Example:
+        >>> _resolve_source_limits({})["max_members"]
+        10000
+        >>> limits = _resolve_source_limits(
+        ...     {"repositories": {"source_limits": {"max_members": 20000}}})
+        >>> limits["max_members"], limits["max_member_bytes"]
+        (20000, 26214400)
+        >>> _resolve_source_limits(
+        ...     {"repositories": {"source_limits": {"max_members": 0}}})
+        Traceback (most recent call last):
+        ...
+        ValueError: Invalid setting repositories.source_limits.max_members: must be a whole number greater than 0
+    """
+    repositories = settings.get("repositories", {})
+    if not isinstance(repositories, dict):
+        raise ValueError("Invalid setting repositories: must be an object")
+
+    overrides = repositories.get("source_limits", {})
+    if not isinstance(overrides, dict):
+        raise ValueError(f"Invalid setting {SOURCE_LIMITS_SETTING}: must be an object")
+
+    for key in overrides:
+        if key not in DEFAULT_SOURCE_LIMITS:
+            raise ValueError(
+                f"Invalid setting {SOURCE_LIMITS_SETTING}: unknown key {key!r}. "
+                f"Allowed keys: {', '.join(DEFAULT_SOURCE_LIMITS)}"
+            )
+
+    limits = dict(DEFAULT_SOURCE_LIMITS)
+    for key in DEFAULT_SOURCE_LIMITS:
+        if key not in overrides:
+            continue
+        value = overrides[key]
+        # bool is a subclass of int, so it must be rejected first
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise ValueError(
+                f"Invalid setting {SOURCE_LIMITS_SETTING}.{key}: "
+                f"must be a whole number greater than 0"
+            )
+        limits[key] = value
+    return limits
+
+
 class RepositoryCreator:
+
+    # Replaced per instance in __init__. The class value lets instances
+    # built without __init__ use the defaults.
+    source_limits = DEFAULT_SOURCE_LIMITS
 
     def __init__(self, repo_name: str, source: Optional[str] = None, region:  Optional[str] = None, profile: Optional[str] = None, prefix: Optional[str] = None, provider: Optional[str] = None, no_browser: Optional[bool] = False, skip_test_merge: Optional[bool] = False, cleanup_on_failure: Optional[bool] = False) -> None:
         self.repo_name = repo_name
@@ -176,10 +331,22 @@ class RepositoryCreator:
         self.settings = config_loader.load_settings()
         self.defaults = config_loader.load_defaults()
 
-        self.provider = provider if provider else self.settings.get('repositories', {}).get('provider', 'codecommit')
+        # A non-object "repositories" setting must not raise AttributeError here;
+        # _resolve_source_limits() below reports it by name.
+        repositories = self.settings.get('repositories', {})
+        default_provider = repositories.get('provider', 'codecommit') if isinstance(repositories, dict) else 'codecommit'
+        self.provider = provider if provider else default_provider
         if self.provider not in VALID_PROVIDERS:
             click.echo(Colorize.error(f"Invalid provider: {self.provider}. Valid providers are: {', '.join(VALID_PROVIDERS)}"))
             Log.error(f"Error: Invalid provider: {self.provider}. Valid providers are: {', '.join(VALID_PROVIDERS)}")
+            sys.exit(1)
+
+        # Validate repositories.source_limits on every run, before any download or repository call
+        try:
+            self.source_limits = _resolve_source_limits(self.settings)
+        except ValueError as e:
+            click.echo(Colorize.error(str(e)))
+            Log.error(str(e))
             sys.exit(1)
 
         if self.provider == 'github':
@@ -206,13 +373,38 @@ class RepositoryCreator:
     # - Utility
     # -------------------------------------------------------------------------
 
-    def parse_s3_url(self, s3_uri: str) -> List[str]:
-        """Parse an S3 URL into bucket and key."""
+    def parse_s3_url(self, s3_uri: str) -> tuple[str, str, Optional[str]]:
+        """Parse an S3 URL into bucket, key, and optional version ID.
+
+        The version ID is the first ``versionId`` query value, parsed with
+        ``urllib.parse.parse_qs``. Other query parameters are ignored. A blank
+        ``versionId`` is dropped by ``parse_qs`` and gives ``None``.
+
+        Args:
+            s3_uri: S3 URL, either ``s3://bucket/key.zip`` or
+                ``s3://bucket/key.zip?versionId=<id>``.
+
+        Returns:
+            Tuple of ``(bucket, key, version_id)``. ``version_id`` is ``None``
+            when the URL has no ``versionId``.
+
+        Raises:
+            SystemExit: With status 1 when the URL does not start with
+                ``s3://``. The error is printed and logged first.
+
+        Example:
+            >>> creator.parse_s3_url('s3://my-bucket/starters/app.zip')
+            ('my-bucket', 'starters/app.zip', None)
+            >>> creator.parse_s3_url('s3://my-bucket/starters/app.zip?versionId=abc123')
+            ('my-bucket', 'starters/app.zip', 'abc123')
+        """
         try:
             parsed = urlparse(s3_uri)
             if parsed.scheme != 's3':
                 raise ValueError("URL must be an S3 URL starting with 's3://'")
-            return parsed.netloc, parsed.path.lstrip('/')
+            version_ids = parse_qs(parsed.query).get('versionId')
+            version_id = version_ids[0] if version_ids else None
+            return parsed.netloc, parsed.path.lstrip('/'), version_id
         except ValueError as e:
             click.echo(Colorize.error(f"Error parsing S3 URL: {str(e)}"))
             Log.error(f"Error: {str(e)}")
@@ -276,56 +468,115 @@ class RepositoryCreator:
     # -------------------------------------------------------------------------
 
     def create_and_seed_repository(self):
-        # Create repository
-        # If this fails, the repository was not created by this run, so no cleanup is offered.
-        self._create_repository()
+        """Prepare the source, create the repository, and seed it.
 
-        # Everything from here until seeding completes runs against a repository this run
-        # just created. On GitHub, any failure here (branch structure, source download or
-        # extract, seeding) goes through one cleanup handler. Inner steps report their own
-        # error and call sys.exit(1), so SystemExit is caught here too and then re-raised
-        # unchanged to keep the exit code and messages. CodeCommit is not affected: each
-        # of its steps keeps its own delete-on-failure logic.
-        #
-        # Temp directory ownership:
-        # - _download_and_extract removes its own directory if it fails and hands it
-        #   to the caller on success.
-        # - _seed_repository_* removes the extracted directory in their ``finally``.
-        # - The GitHub seed clone (self._github_clone_dir) must survive seeding so the
-        #   merge can reuse it. It is removed after the merge step on success, and
-        #   here on failure, after the cleanup prompt/handler has run.
+        Order of steps:
+
+        1. With a source, download and extract it first, before any
+           repository exists (``_download_and_extract()``).
+        2. Create the repository (``_create_repository()``).
+        3. Create the ``dev`` and ``test`` branches
+           (``_create_dev_test_branches()``).
+        4. With a source, seed the repository from the extracted directory
+           (``_seed_repository()``), then merge ``dev`` into ``test`` or print
+           the ``--skip-test-merge`` notice.
+
+        Without a source, only steps 2 and 3 run.
+
+        Which failures offer cleanup:
+
+        - A failure in step 1 prints its own error and exits 1. No repository
+          exists, so no cleanup is offered and no repository is deleted.
+        - A failure in step 2 means this run did not create the repository,
+          so no cleanup is offered.
+        - A failure in step 3 or 4 on GitHub goes through
+          ``_handle_github_seeding_failure()`` once (a prompt, or automatic
+          deletion with ``--cleanup-on-failure``). On CodeCommit each of those
+          steps keeps its own delete-on-failure logic.
+        - ``KeyboardInterrupt`` and other ``BaseException`` types offer no
+          cleanup, but the GitHub seed clone is still removed.
+
+        Temp directory ownership:
+
+        - ``_download_and_extract()`` removes its directory if it fails and
+          hands it to this method on success.
+        - ``_seed_repository_*`` remove the extracted directory in their
+          ``finally``.
+        - The ``finally`` in this method removes it on every other path, for
+          example when step 2 or 3 fails. A second removal is harmless.
+        - The GitHub seed clone (``self._github_clone_dir``) must survive
+          seeding so the merge can reuse it. It is removed after the merge
+          step on success, and on failure after the cleanup handler has run.
+
+        Raises:
+            SystemExit: With status 1 when any step fails. Inner steps print
+                their own errors, and the exit is re-raised unchanged.
+
+        Example:
+            >>> creator = RepositoryCreator(args)  # doctest: +SKIP
+            >>> creator.create_and_seed_repository()  # doctest: +SKIP
+        """
+        temp_dir = None
+        if self.source:
+            # Preparation. No repository exists yet, so a failure here prints its
+            # own message and exits 1 without any repository cleanup.
+            # _download_and_extract removes its directory on failure and hands it
+            # over on success.
+            temp_dir = self._download_and_extract()
+
         try:
-            # Create branch structure
-            self._create_dev_test_branches()
+            # Create repository
+            # If this fails, the repository was not created by this run, so no cleanup is offered.
+            self._create_repository()
+
+            # From here until seeding completes, steps run against a repository this
+            # run just created. On GitHub, any failure here (branch structure,
+            # seeding) goes through one cleanup handler. Inner steps report their own
+            # error and call sys.exit(1), so SystemExit is caught here too and then
+            # re-raised unchanged to keep the exit code and messages. CodeCommit is
+            # not affected: each of its steps keeps its own delete-on-failure logic.
+            #
+            # Temp directory ownership:
+            # - _download_and_extract removes its own directory if it fails and hands
+            #   it to this method on success.
+            # - _seed_repository_* removes the extracted directory in their ``finally``.
+            # - The outer ``finally`` below removes it on every other path.
+            # - The GitHub seed clone (self._github_clone_dir) must survive seeding so
+            #   the merge can reuse it. It is removed after the merge step on success,
+            #   and here on failure, after the cleanup prompt/handler has run.
+            try:
+                # Create branch structure
+                self._create_dev_test_branches()
+
+                if (self.source):
+                    # Seed repository with initial commit
+                    self._seed_repository(temp_dir)
+            except (Exception, SystemExit) as e:
+                try:
+                    is_failure = not (isinstance(e, SystemExit) and e.code in (None, 0))
+                    if self.provider == 'github' and is_failure:
+                        self._handle_github_seeding_failure()
+                finally:
+                    self._cleanup_github_clone()
+                raise
+            except BaseException:
+                # e.g. KeyboardInterrupt: no cleanup prompt, but do not leak the seed clone
+                self._cleanup_github_clone()
+                raise
 
             if (self.source):
-                # Download and extract files
-                temp_dir = self._download_and_extract()
-
-                # Seed repository with initial commit
-                self._seed_repository(temp_dir)
-        except (Exception, SystemExit) as e:
-            try:
-                is_failure = not (isinstance(e, SystemExit) and e.code in (None, 0))
-                if self.provider == 'github' and is_failure:
-                    self._handle_github_seeding_failure()
-            finally:
-                self._cleanup_github_clone()
-            raise
-        except BaseException:
-            # e.g. KeyboardInterrupt: no cleanup prompt, but do not leak the seed clone
-            self._cleanup_github_clone()
-            raise
-
-        if (self.source):
-            # After seeding, merge dev -> test so a test pipeline can be created immediately
-            try:
-                if self.skip_test_merge:
-                    self._skip_test_merge_notice()
-                else:
-                    self._merge_dev_to_test()
-            finally:
-                self._cleanup_github_clone()
+                # After seeding, merge dev -> test so a test pipeline can be created immediately
+                try:
+                    if self.skip_test_merge:
+                        self._skip_test_merge_notice()
+                    else:
+                        self._merge_dev_to_test()
+                finally:
+                    self._cleanup_github_clone()
+        finally:
+            # _seed_repository_* already removed the directory on the seeding path.
+            # _remove_temp_dir ignores a missing directory and None.
+            self._remove_temp_dir(temp_dir)
 
 
     def _create_repository(self):
@@ -426,13 +677,47 @@ class RepositoryCreator:
         except Exception as e:
             self._handle_merge_failure(e)
 
+    def _repository_description(self) -> str:
+        """Build the description text for a newly created repository.
+
+        The text is `Repository seeded from <source>` when a source is set
+        and `Repository created by create_repo.py` otherwise. The source
+        comes from the command line, so every run of whitespace or control
+        characters (Unicode category Cc) is replaced by one space and the
+        result is stripped. A result longer than
+        `REPOSITORY_DESCRIPTION_MAX_LENGTH` is cut to its first 197
+        characters followed by `...`.
+
+        Returns:
+            The description, at most `REPOSITORY_DESCRIPTION_MAX_LENGTH`
+            characters long.
+
+        Example:
+            >>> creator = RepositoryCreator.__new__(RepositoryCreator)
+            >>> creator.source = "s3://bucket/starter.zip"
+            >>> creator._repository_description()
+            'Repository seeded from s3://bucket/starter.zip'
+            >>> creator.source = None
+            >>> creator._repository_description()
+            'Repository created by create_repo.py'
+        """
+        if self.source:
+            description = f"Repository seeded from {self.source}"
+        else:
+            description = "Repository created by create_repo.py"
+        # [\x00-\x1f\x7f-\x9f] is exactly Unicode category Cc
+        description = re.sub(r'[\s\x00-\x1f\x7f-\x9f]+', ' ', description).strip()
+        if len(description) > REPOSITORY_DESCRIPTION_MAX_LENGTH:
+            description = description[:REPOSITORY_DESCRIPTION_MAX_LENGTH - 3] + '...'
+        return description
+
     def _create_repository_codecommit(self):
         try:
             click.echo(Colorize.output_with_value("Creating CodeCommit repository:", self.repo_name))
             Log.info(f"Creating CodeCommit repository: {self.repo_name}")
             response = self.codecommit_client.create_repository(
                 repositoryName=self.repo_name,
-                repositoryDescription=f'Repository seeded from {self.source}',
+                repositoryDescription=self._repository_description(),
                 tags=self.tags
             )
             click.echo(Colorize.output_with_value("CodeCommit Repository created:", response['repositoryMetadata']['cloneUrlHttp']))
@@ -452,7 +737,7 @@ class RepositoryCreator:
             Log.info(f"Creating GitHub repository: {self.repo_name}")
 
             # Create repository
-            success = GitHubUtils.create_repo(self.repo_name, True, "asdf")
+            success = GitHubUtils.create_repo(self.repo_name, True, self._repository_description())
 
             response = {}
 
@@ -674,13 +959,250 @@ class RepositoryCreator:
             )
         return target
 
+    @staticmethod
+    def _download_s3_object(s3_client, bucket: str, key: str, version_id: Optional[str],
+                            zip_path: str, max_bytes: int) -> None:
+        """Stream an S3 object to a file and stop when it exceeds a size cap.
+
+        ``get_object`` is used instead of the managed transfer helper so the
+        size can be checked while the body streams. ``VersionId`` is sent only when
+        ``version_id`` is not ``None``. An oversized ``ContentLength`` fails
+        before the body is read and before ``zip_path`` is created. The chunk
+        that would push the byte count over ``max_bytes`` is not written, and a
+        body of exactly ``max_bytes`` succeeds. The body is always closed.
+
+        Args:
+            s3_client: A boto3 S3 client (authenticated or anonymous).
+            bucket (str): The S3 bucket name.
+            key (str): The S3 object key.
+            version_id (Optional[str]): The object version to download, or
+                ``None`` for the current version.
+            zip_path (str): Path of the file to write.
+            max_bytes (int): Maximum number of bytes to accept.
+
+        Returns:
+            None
+
+        Raises:
+            DownloadSizeExceededError: If the object is larger than ``max_bytes``.
+            botocore.exceptions.ClientError: If S3 rejects the request.
+            OSError: If ``zip_path`` cannot be written.
+
+        Example:
+            >>> RepositoryCreator._download_s3_object(
+            ...     s3_client, 'starters', 'apps/web.zip', None,
+            ...     '/tmp/seed/source.zip', 278921216)
+        """
+        request = {'Bucket': bucket, 'Key': key}
+        if version_id is not None:
+            request['VersionId'] = version_id
+        response = s3_client.get_object(**request)
+        body = response['Body']
+        try:
+            content_length = response.get('ContentLength')
+            if isinstance(content_length, int) and content_length > max_bytes:
+                raise DownloadSizeExceededError(max_bytes)
+            written_bytes = 0
+            with open(zip_path, 'wb') as zip_file:
+                for chunk in body.iter_chunks(chunk_size=_S3_DOWNLOAD_CHUNK_BYTES):
+                    written_bytes += len(chunk)
+                    if written_bytes > max_bytes:
+                        raise DownloadSizeExceededError(max_bytes)
+                    zip_file.write(chunk)
+        finally:
+            body.close()
+
+    @staticmethod
+    def _s3_access_denied_sentence(bucket: str, is_public: bool) -> str:
+        """Return the sentence that explains an S3 access denied error.
+
+        The wording depends on whether the anonymous or the authenticated
+        client made the request.
+
+        Args:
+            bucket (str): The S3 bucket name.
+            is_public (bool): True if the bucket is accessed anonymously.
+
+        Returns:
+            str: The anonymous-access or authenticated-access sentence.
+
+        Example:
+            >>> RepositoryCreator._s3_access_denied_sentence('starters', True)
+            "Access denied when using anonymous access for bucket 'starters'. The bucket may not be public or may require authentication."
+        """
+        if is_public:
+            return (f"Access denied when using anonymous access for bucket '{bucket}'. "
+                    f"The bucket may not be public or may require authentication.")
+        return (f"Access denied when using authenticated access for bucket '{bucket}'. "
+                f"Check your permissions or try using anonymous access.")
+
+    def _source_download_cap(self) -> int:
+        """Return the maximum number of bytes to download for the source zip.
+
+        The cap is the effective ``max_total_bytes`` limit plus
+        ``SOURCE_ZIP_DOWNLOAD_MARGIN_BYTES``, which leaves room for the
+        compression overhead of a zip whose entries total ``max_total_bytes``.
+        Both download paths and the size error message use it.
+
+        Returns:
+            int: The download cap in bytes.
+
+        Example:
+            >>> creator.source_limits = {'max_members': 10000,
+            ...     'max_member_bytes': 26214400, 'max_total_bytes': 262144000}
+            >>> creator._source_download_cap()
+            278921216
+        """
+        return self.source_limits['max_total_bytes'] + SOURCE_ZIP_DOWNLOAD_MARGIN_BYTES
+
+    def _check_zip_limits(self, zip_ref: zipfile.ZipFile) -> None:
+        """Check an open zip's central directory against the effective limits.
+
+        Only the central directory is used (``zip_ref.filelist`` and the
+        declared ``file_size`` values). No member data is read. Every entry is
+        counted, including directory entries, the GitHub root directory entry,
+        and entries with duplicate names. The checks run in this order and stop
+        at the first violation: entry count, then for each entry in order the
+        member size and the running total. A value equal to a limit passes.
+
+        Args:
+            zip_ref (zipfile.ZipFile): The open zip file to check.
+
+        Returns:
+            None
+
+        Raises:
+            ZipLimitExceededError: If the entry count, a member's declared size,
+                or the running total of declared sizes is greater than its limit.
+                The message names the measured value, the limit, and the settings
+                key that raises it. A member name in the message is escaped.
+
+        Example:
+            >>> with zipfile.ZipFile('/tmp/seed/source.zip') as zip_ref:
+            ...     creator._check_zip_limits(zip_ref)
+        """
+        limits = self.source_limits
+        entries = zip_ref.filelist
+
+        max_members = limits['max_members']
+        if len(entries) > max_members:
+            raise ZipLimitExceededError(
+                f"zip has {len(entries)} entries; the limit is {max_members} "
+                f"({SOURCE_LIMITS_SETTING}.max_members)")
+
+        max_member_bytes = limits['max_member_bytes']
+        max_total_bytes = limits['max_total_bytes']
+        total_bytes = 0
+        for zip_info in entries:
+            if zip_info.file_size > max_member_bytes:
+                raise ZipLimitExceededError(
+                    f"zip member {self._escape_member_name(zip_info.filename)} is "
+                    f"{zip_info.file_size} bytes; the limit is {max_member_bytes} "
+                    f"({SOURCE_LIMITS_SETTING}.max_member_bytes)")
+            total_bytes += zip_info.file_size
+            if total_bytes > max_total_bytes:
+                # The check stops at the first entry that crosses the limit, so
+                # the full total can be larger than the value shown.
+                raise ZipLimitExceededError(
+                    f"zip entries total at least {total_bytes} bytes; the limit is "
+                    f"{max_total_bytes} ({SOURCE_LIMITS_SETTING}.max_total_bytes)")
+
+    def _download_source(self, zip_path: str) -> None:
+        """Download the source zip to ``zip_path`` within the download cap.
+
+        The S3 path downloads with ``get_object`` on the anonymous client for
+        public buckets and the authenticated client otherwise, honoring a
+        ``?versionId=`` in the source URL. The GitHub path uses
+        ``GitHubUtils.download_zip_from_url``. Both stop at the download cap
+        from ``_source_download_cap()``.
+
+        Every failure prints one error line, logs the failure (with credentials
+        redacted for client and other errors), and exits with status 1, so no
+        failure falls through to opening ``zip_path``. ``KeyboardInterrupt`` and
+        ``SystemExit`` raised by the download are not caught.
+
+        Args:
+            zip_path (str): Path of the file to write the zip to.
+
+        Returns:
+            None
+
+        Raises:
+            SystemExit: With status 1 if the source type is invalid, the download
+                is larger than the cap, S3 returns a client error, or any other
+                exception occurs while downloading.
+
+        Example:
+            >>> creator._download_source('/tmp/seed/source.zip')
+            Downloading zip from S3: s3://starters/app.zip
+        """
+        download_cap = self._source_download_cap()
+        s3_bucket = None
+        s3_key = None
+        s3_version_id = None
+        s3_client = None
+        is_public = False
+
+        if self.source_type == 's3':
+            s3_bucket, s3_key, s3_version_id = self.parse_s3_url(self.source)
+
+            click.echo(Colorize.output_with_value("Downloading zip from S3:", self.source))
+            Log.info(f"Downloading zip from S3: {self.source}")
+
+            # Switch to anonymous client if the bucket is public
+            is_public = self.is_bucket_public(s3_bucket)
+            s3_client = self.s3_client_anonymous if is_public else self.s3_client
+
+        elif self.source_type == 'github':
+            click.echo(Colorize.output_with_value("Downloading zip from GitHub:", self.source))
+            Log.info(f"Downloading zip from GitHub: {self.source}")
+
+        else:
+            click.echo(Colorize.error(f"Invalid source type: {self.source_type}"))
+            Log.error(f"Error: Invalid source type: {self.source_type}")
+            sys.exit(1)
+
+        try:
+            if self.source_type == 's3':
+                self._download_s3_object(
+                    s3_client, s3_bucket, s3_key, s3_version_id, zip_path, download_cap)
+            else:
+                GitHubUtils.download_zip_from_url(
+                    self.source, zip_path, max_bytes=download_cap)
+        except DownloadSizeExceededError:
+            message = (f"Source zip download exceeds the size limit of {download_cap} bytes "
+                       f"({SOURCE_LIMITS_SETTING}.max_total_bytes plus 16 MiB)")
+            click.echo(Colorize.error(f"{message}. No repository was created."))
+            Log.error(message)
+            sys.exit(1)
+        except botocore.exceptions.ClientError as e:
+            code = e.response.get('Error', {}).get('Code', '')
+            hint = ''
+            if code in ('AccessDenied', '403'):
+                hint = ' ' + self._s3_access_denied_sentence(s3_bucket, is_public)
+            message = f"Could not download the source zip from S3 bucket '{s3_bucket}' ({code})."
+            click.echo(Colorize.error(f"{message}{hint} No repository was created."))
+            Log.error(f"{message}{hint} {_redact(str(e))}")
+            sys.exit(1)
+        except Exception as e:
+            click.echo(Colorize.error(
+                "Could not download the source zip. Check logs for more information. "
+                "No repository was created."))
+            Log.error(f"Could not download the source zip: {_redact(str(e))}")
+            sys.exit(1)
+
     def _download_and_extract(self):
         """Download the seed source and extract it into a new temporary directory.
 
+        The caller is ``create_and_seed_repository()``, which runs this step
+        before any repository exists. A failure here therefore never leaves a
+        repository behind and never offers repository cleanup.
+
         This method owns the temporary directory until it returns. On success the
         directory is handed to the caller (which passes it to ``_seed_repository``,
-        which removes it). On any failure (exception or ``sys.exit``) the directory
-        is removed here before the failure propagates.
+        which removes it, and removes it again on every exit path). On any failure
+        (exception or ``sys.exit``) the directory is removed here before the
+        failure propagates.
 
         Returns:
             str: Path to the directory containing the extracted files.
@@ -699,47 +1221,50 @@ class RepositoryCreator:
                 self._remove_temp_dir(temp_dir)
 
     def _download_and_extract_into(self, temp_dir):
+        """Download the source zip into ``temp_dir`` and extract its members there.
+
+        Runs two steps. The download step (``_download_source()``) fetches the
+        zip to ``<temp_dir>/source.zip`` and exits 1 on any failure, so a failed
+        download never reaches the zip open. The extraction step opens the zip,
+        checks the central directory against the effective limits
+        (``_check_zip_limits()``) before anything is written, then writes each
+        member after the containment check.
+
+        These exceptions in the extraction step end the run:
+        ``ZipLimitExceededError`` (a limit was exceeded), ``UnsafeZipMemberError``
+        (a member resolves outside ``temp_dir``), and any other ``Exception``
+        (for example ``zipfile.BadZipFile``). Each prints one error line that
+        ends with ``No repository was created.``, logs the failure, and exits 1.
+        This method exits 1 rather than raising. No repository exists when it
+        runs, so nothing is deleted. ``_download_and_extract()`` removes
+        ``temp_dir`` on failure.
+
+        Args:
+            temp_dir (str): Existing empty directory to download and extract into.
+
+        Returns:
+            str: ``temp_dir``, which now holds the extracted files.
+
+        Raises:
+            SystemExit: With status 1 on any download or extraction failure.
+
+        Example:
+            >>> temp_dir = tempfile.mkdtemp()
+            >>> creator._download_and_extract_into(temp_dir)  # doctest: +SKIP
+            Extracted files: 12
+        """
         zip_path = os.path.join(temp_dir, 'source.zip')
 
-        if self.source_type == 's3':
-
-            s3_bucket, s3_key = self.parse_s3_url(self.source)
-
-            click.echo(Colorize.output_with_value("Downloading zip from S3:", self.source))
-            Log.info(f"Downloading zip from S3: {self.source}")
-
-            # Switch to anonymous client if the bucket is public
-            s3_client = self.s3_client_anonymous if self.is_bucket_public(s3_bucket) else self.s3_client
-            try:
-                s3_client.download_file(s3_bucket, s3_key, zip_path)
-            except botocore.exceptions.ClientError as e:
-                if e.response['Error']['Code'] == 'AccessDenied':
-                    if self.is_bucket_public(s3_bucket):
-                        error_msg = f"Access denied when using anonymous access for bucket '{s3_bucket}'. The bucket may not be public or may require authentication."
-                    else:
-                        error_msg = f"Access denied when using authenticated access for bucket '{s3_bucket}'. Check your permissions or try using anonymous access."
-                    
-                    Log.error(error_msg)
-                    click.echo(Colorize.error(error_msg))
-                else:
-                    # Re-raise other client errors
-                    raise
-
-        elif self.source_type == 'github':
-
-            click.echo(Colorize.output_with_value("Downloading zip from GitHub:", self.source))
-            Log.info(f"Downloading zip from GitHub: {self.source}")
-            # Download the zip file from GitHub
-            GitHubUtils.download_zip_from_url(self.source, zip_path)
-
-        else:
-            
-            click.echo(Colorize.error(f"Invalid source type: {self.source_type}"))
-            Log.error(f"Error: Invalid source type: {self.source_type}")
-            sys.exit(1)
+        # Download step. Exits 1 on failure, so a failed download never falls
+        # through to opening source.zip.
+        self._download_source(zip_path)
 
         try:
             with zipfile.ZipFile(zip_path, 'r') as zip_ref:
+                # Check limits from the central directory before the GitHub
+                # prefix scan and before any directory or file is created
+                self._check_zip_limits(zip_ref)
+
                 # For GitHub sources, identify the common prefix (outer directory)
                 common_prefix = None
                 if self.source_type == 'github':
@@ -803,15 +1328,16 @@ class RepositoryCreator:
             return temp_dir
             
         except Exception as e:
-            if isinstance(e, UnsafeZipMemberError):
-                click.echo(Colorize.error(f"Unsafe source zip: {e}. Nothing was seeded."))
+            if isinstance(e, ZipLimitExceededError):
+                click.echo(Colorize.error(f"Source zip exceeds a limit: {e}. No repository was created."))
+                Log.error(f"Source zip exceeds a limit: {e}")
+            elif isinstance(e, UnsafeZipMemberError):
+                click.echo(Colorize.error(f"Unsafe source zip: {e}. No repository was created."))
                 Log.error(f"Unsafe source zip rejected: {e}")
             else:
-                click.echo(Colorize.error(f"Error in download and extract process. Check logs for more information."))
+                click.echo(Colorize.error("Error in download and extract process. Check logs for more information. No repository was created."))
                 Log.error(f"Error in download and extract process: {str(e)}")
-            if self.provider == 'codecommit':
-                self._delete_codecommit_repository()
-            # GitHub: cleanup is offered once by create_and_seed_repository
+            # No repository exists yet, so there is nothing to delete.
             # The temp dir is removed by _download_and_extract
             sys.exit(1)
 
@@ -1552,9 +2078,16 @@ Notes:
     pipeline immediately. Use --skip-test-merge to leave test unchanged. If no
     source/starter is selected, nothing is seeded and no merge is performed.
 
-    If seeding a GitHub repository fails, you are asked whether to delete the
-    repository (default N). Use --cleanup-on-failure to delete it without a
-    prompt, for example in headless or CI/CD runs.
+    The source (--source or a selected application starter) is downloaded and
+    checked before the repository is created. If the source cannot be
+    downloaded or is rejected (for example, it exceeds the size limits in
+    repositories.source_limits), the script exits with status 1 and no
+    repository is created.
+
+    If a step fails after a GitHub repository is created (branch structure or
+    seeding), you are asked whether to delete the repository (default N). Use
+    --cleanup-on-failure to delete it without a prompt, for example in headless
+    or CI/CD runs.
 
     Run this script from the 'main' branch of your SAM config repository (the repository that contains cli/). It stops on any other branch.
 """

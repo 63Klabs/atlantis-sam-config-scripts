@@ -261,6 +261,18 @@ For additional update settings, run the following command:
 ./cli/update.py -h
 ```
 
+`create_repo.py` limits the size of source zips. To raise the limits, add `repositories.source_limits` to `defaults/settings.json`. See [Source zip limits](docs/SCRIPT-GUIDE.md#source-zip-limits) in the script guide.
+
+```json
+{
+	"repositories": {
+		"source_limits": {
+			"max_total_bytes": 524288000
+		}
+	}
+}
+```
+
 ### Delete
 
 Permissions can be modified to restrict who can delete pipeline stacks and their associated application deployments.

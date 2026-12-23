@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 
-VERSION = "v0.2.0/2026-11-14"
+VERSION = "v0.3.0/2026-12-23"
 # Developed by Chad Kluck with AI assistance from Amazon Q Developer and GitHub Copilot
 
 """
@@ -19,6 +19,61 @@ import requests
 from typing import Dict, List, Optional
 
 from lib.logger import Log
+
+REQUEST_TIMEOUT_SECONDS = (10, 60)  # (connect, read) for requests.get
+
+
+class DownloadSizeExceededError(Exception):
+    """Raised when a download is larger than the allowed number of bytes.
+
+    The message gives the limit in bytes and never contains the URL.
+
+    Attributes:
+        max_bytes (int): The limit that was exceeded.
+
+    Example:
+        >>> raise DownloadSizeExceededError(1024)
+        Traceback (most recent call last):
+        ...
+        DownloadSizeExceededError: download exceeds the size limit of 1024 bytes
+    """
+
+    def __init__(self, max_bytes: int) -> None:
+        """Initialize the error with the limit that was exceeded.
+
+        Args:
+            max_bytes (int): The limit in bytes that the download exceeded.
+        """
+        self.max_bytes = max_bytes
+        super().__init__(f"download exceeds the size limit of {max_bytes} bytes")
+
+
+def _parse_content_length(value: Optional[str]) -> Optional[int]:
+    """Return a Content-Length header value as an int.
+
+    Args:
+        value (str, optional): The raw header value, or None when the header
+            is missing.
+
+    Returns:
+        int or None: The length in bytes, or None when the value is missing or
+            is not an integer.
+
+    Example:
+        >>> _parse_content_length("1024")
+        1024
+        >>> _parse_content_length("abc") is None
+        True
+        >>> _parse_content_length(None) is None
+        True
+    """
+    if value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
 
 # =============================================================================
 # ----- GITHUB UTILS ----------------------------------------------------------
@@ -230,15 +285,25 @@ class GitHubUtils:
 
     @staticmethod
     def get_latest_release(owner: str, repo: str) -> str:
-        """
-        Get the latest release tag from a GitHub repository
-        
+        """Get the latest release tag from a GitHub repository.
+
+        The request uses ``REQUEST_TIMEOUT_SECONDS`` as its (connect, read)
+        timeout, so a server that stops answering does not hang the caller.
+
         Args:
-            owner (str): GitHub repository owner
-            repo (str): GitHub repository name
-        
+            owner (str): GitHub repository owner.
+            repo (str): GitHub repository name.
+
         Returns:
-            str: Latest release tag (e.g. 'v1.0.0')
+            str: Latest release tag (e.g. 'v1.0.0').
+
+        Raises:
+            Exception: ``Failed to get latest release: ...`` when the request
+                fails, times out, or returns an HTTP error status.
+
+        Example:
+            >>> GitHubUtils.get_latest_release('63Klabs', 'atlantis-sam-config-scripts')  # doctest: +SKIP
+            'v0.0.22'
         """
         try:
             # Query the GitHub API for latest release
@@ -246,7 +311,8 @@ class GitHubUtils:
                 f"https://api.github.com/repos/{owner}/{repo}/releases/latest",
                 headers={
                     'Accept': 'application/vnd.github.v3+json'
-                }
+                },
+                timeout=REQUEST_TIMEOUT_SECONDS
             )
             response.raise_for_status()
             
@@ -281,34 +347,81 @@ class GitHubUtils:
     #         raise Exception(f"Failed to download ZIP file: {str(e)}")
 
     @staticmethod
-    def download_zip_from_url(url: str, zip_path: Optional[str] = None) -> str:
-        """
-        Download a ZIP file from a GitHub repository URL
+    def download_zip_from_url(url: str, zip_path: Optional[str] = None,
+                              max_bytes: Optional[int] = None) -> str:
+        """Download a ZIP file from a GitHub repository URL.
+
+        The request uses ``REQUEST_TIMEOUT_SECONDS`` as its (connect, read)
+        timeout. When ``max_bytes`` is set, the download stops as soon as the
+        size is known to exceed it: before the file is opened when
+        ``Content-Length`` is over the cap, otherwise before the chunk that
+        would push the byte count over the cap is written. A partial file is
+        removed whoever created it.
+
         Args:
-            url (str): GitHub repository URL
-            zip_path (Optional[str]): Path to save the ZIP file, if provided
+            url (str): GitHub repository URL.
+            zip_path (Optional[str]): Path to save the ZIP file. A temporary
+                file is created when not provided. Defaults to None.
+            max_bytes (Optional[int]): Largest number of bytes to accept.
+                No limit when None. Defaults to None.
+
         Returns:
-            str: Path to the downloaded ZIP file
+            str: Path to the downloaded ZIP file.
+
+        Raises:
+            DownloadSizeExceededError: The download is larger than
+                ``max_bytes``. Raised as is, never wrapped, and the message
+                does not contain the URL.
+            Exception: ``Failed to download ZIP file: ...`` when the request
+                fails, times out, or returns an HTTP error status.
+
+        Example:
+            >>> path = GitHubUtils.download_zip_from_url(
+            ...     'https://github.com/acme/app/archive/refs/heads/main.zip',
+            ...     '/tmp/source.zip',
+            ...     max_bytes=100 * 1024 * 1024)  # doctest: +SKIP
+            >>> path  # doctest: +SKIP
+            '/tmp/source.zip'
         """
         temp_file_created = False
+        response = None
         try:
             # Create a temporary file with .zip extension if zip_path is not provided
             if zip_path is None:
                 with tempfile.NamedTemporaryFile(suffix='.zip', delete=False) as temp_file:
                     zip_path = temp_file.name
                     temp_file_created = True
-            
-            response = requests.get(url, stream=True)
+
+            response = requests.get(url, stream=True, timeout=REQUEST_TIMEOUT_SECONDS)
             response.raise_for_status()  # Raise an exception for HTTP errors
+
+            if max_bytes is not None:
+                declared_bytes = _parse_content_length(response.headers.get('Content-Length'))
+                if declared_bytes is not None and declared_bytes > max_bytes:
+                    raise DownloadSizeExceededError(max_bytes)
+
+            written_bytes = 0
             with open(zip_path, 'wb') as f:
                 for chunk in response.iter_content(chunk_size=8192):
+                    if max_bytes is not None:
+                        written_bytes += len(chunk)
+                        if written_bytes > max_bytes:
+                            raise DownloadSizeExceededError(max_bytes)
                     f.write(chunk)
             return zip_path
+        except DownloadSizeExceededError:
+            # A partial zip is useless to every caller, so remove it whoever created it
+            if zip_path and os.path.exists(zip_path):
+                os.unlink(zip_path)
+            raise
         except requests.exceptions.RequestException as e:
             # Clean up the temporary file if we created one and an error occurred
             if temp_file_created and zip_path and os.path.exists(zip_path):
                 os.unlink(zip_path)
             raise Exception(f"Failed to download ZIP file: {str(e)}")
+        finally:
+            if response is not None:
+                response.close()
 
 
     @staticmethod

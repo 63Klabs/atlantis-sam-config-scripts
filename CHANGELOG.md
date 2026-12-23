@@ -56,6 +56,14 @@ To update your local cli scripts from GitHub repository:
   - A detached HEAD, a directory that is not a git repository, and a missing git installation also stop the script. The check runs right after the arguments are read, before any AWS login.
 - **defaults/pipeline/sample.defaults.json** - Removed the obsolete `DeployBucket` parameter override [Spec: 0-0-23-review-skeleton-creation-and-headless-for-config](.kiro/specs/0-0-23-review-skeleton-creation-and-headless-for-config/), addresses [#6](https://github.com/63Klabs/atlantis-sam-config-scripts/issues/6) (This will only affect new installs, not updates from the update.py script)
 - **.gitignore** - Widened the log directory pattern from `cli/logs` to `**/cli/logs/`, so stray `cli/logs/` directories anywhere in the repository are ignored [Spec: 0-0-23-lib-logger-py-log-directory-is-relative-to-the](.kiro/specs/0-0-23-lib-logger-py-log-directory-is-relative-to-the/), addresses [#26](https://github.com/63Klabs/atlantis-sam-config-scripts/issues/26) (This will only affect new installs, not updates from the update.py script)
+- **Script: create_repo.py v0.4.0** - Downloaded and checked the source before creating the repository, so a source that fails leaves no repository behind [Spec: 0-0-23-create-repo-py-zip-source-hardening](.kiro/specs/0-0-23-create-repo-py-zip-source-hardening/), addresses [#17](https://github.com/63Klabs/atlantis-sam-config-scripts/issues/17)
+  - A source that cannot be downloaded, exceeds a limit, or contains an unsafe path stops the script with exit status 1 before any repository exists. The new messages end with `No repository was created.`
+  - GitHub users no longer see the `Delete repository? (y/N)` prompt for source failures, and no CodeCommit repository is created and then deleted for them.
+  - Failures after the repository exists (creating the branches or seeding) keep the delete prompt, `--cleanup-on-failure`, and the CodeCommit deletion.
+  - The `create_repo.py -h` notes describe the new order.
+- **Script: create_repo.py v0.4.0** - Gave new repositories a real description [Spec: 0-0-23-create-repo-py-zip-source-hardening](.kiro/specs/0-0-23-create-repo-py-zip-source-hardening/)
+  - The description is `Repository seeded from <source>` when a source is used, and `Repository created by create_repo.py` otherwise. Control characters are replaced with spaces and the text is cut to 200 characters.
+  - GitHub repositories previously got the description `asdf`, and CodeCommit repositories created without a source got `Repository seeded from None`.
 
 ### Removed
 - **Script: config.py v0.3.0** - Stopped saving values to `defaults/` in every mode [Spec: 0-0-23-review-skeleton-creation-and-headless-for-config](.kiro/specs/0-0-23-review-skeleton-creation-and-headless-for-config/), addresses [#6](https://github.com/63Klabs/atlantis-sam-config-scripts/issues/6)
@@ -122,6 +130,10 @@ To update your local cli scripts from GitHub repository:
     git ls-files -- 'cli/cli/*' 'cli/docs/*'
     ```
 
+- **Script: create_repo.py v0.4.0** - Fixed `?versionId=` on an `s3://` source being ignored, so the current version of the object was downloaded [Spec: 0-0-23-create-repo-py-zip-source-hardening](.kiro/specs/0-0-23-create-repo-py-zip-source-hardening/)
+  - `--source s3://bucket/key.zip?versionId=<version>` now downloads that version of the object.
+  - Pinning a version needs `s3:GetObjectVersion` on the object. For a public bucket, the bucket policy must grant `s3:GetObjectVersion`.
+
 ### Security
 - **Script: config.py v0.2.1** - Rejected `prefix`, `project_id`, and `stage_id` values that contain anything other than lowercase letters, digits, and dashes, or that start with a dash [Spec: 0-0-23-config-py-validate-prefix-and-project-id](.kiro/specs/0-0-23-config-py-validate-prefix-and-project-id/), addresses [#18](https://github.com/63Klabs/atlantis-sam-config-scripts/issues/18)
   - The check runs before any file, git, or AWS access, in interactive, `--skeleton`, and `--headless` modes. An invalid value stops the run with a clear error and exit status 1.
@@ -135,13 +147,37 @@ To update your local cli scripts from GitHub repository:
   - Existing samconfig directories whose names contain other characters (for example uppercase letters or underscores) must be renamed before these scripts accept them.
 - **Library: atlantis.py v0.3.0** - Added the name rule and its helpers [Spec: 0-0-23-config-py-validate-prefix-and-project-id](.kiro/specs/0-0-23-config-py-validate-prefix-and-project-id/), addresses [#18](https://github.com/63Klabs/atlantis-sam-config-scripts/issues/18)
   - Added `NAME_ARGUMENT_PATTERN`, `NAME_ARGUMENT_RULE_TEXT`, `Utils.is_valid_name_argument()`, `Utils.get_name_argument_errors()`, and `Utils.exit_on_name_argument_errors()`
-- **Script: update.py v0.2.2** - Checked each zip member against its resolved destination, and escaped member names in output [Spec: 0-0-23-update-py-dryrun-creates-target-directories](.kiro/specs/0-0-23-update-py-dryrun-creates-target-directories/), addresses [#22](https://github.com/63Klabs/atlantis-sam-config-scripts/issues/22)
+- **Script: update.py v0.2.2** - Checked each zip member against its resolved destination, and escaped member names in output [Spec: 0-0-23-update-py-dryrun-creates-target-directories](.kiro/specs/0-0-23-update-py-dryrun-creates-target-directories/), addresses [#15](https://github.com/63Klabs/atlantis-sam-config-scripts/issues/15) and [#22](https://github.com/63Klabs/atlantis-sam-config-scripts/issues/22)
   - A member whose resolved destination is outside the target directory is rejected as a per-file failure. This includes sibling-prefix names such as `cli/../cli-other/x.py`, which a string-prefix check let through.
   - A member that would leave `cli/` or `docs/` through a symlink is now rejected.
   - Zip member names are escaped in console and log output, so control characters in a name cannot change what the terminal shows.
 - **Script: update.py v0.2.2** - Redacted credentials in the `Downloading zip file from` and `Invalid GitHub repository URL` lines, and added warnings about credentials in URLs [Spec: 0-0-23-update-py-dryrun-creates-target-directories](.kiro/specs/0-0-23-update-py-dryrun-creates-target-directories/), addresses [#24](https://github.com/63Klabs/atlantis-sam-config-scripts/issues/24)
   - `docs/SCRIPT-GUIDE.md`, `README.md`, and `update.py -h` now warn not to put tokens, passwords, or access keys in a URL. Source URLs are printed and written to `cli/logs/`.
   - Redaction only catches known forms. Do not rely on it to protect a secret placed in a URL.
+- **Script: create_repo.py v0.4.0** - Limited the size of the source zip and checked the limits before anything is written [Spec: 0-0-23-create-repo-py-zip-source-hardening](.kiro/specs/0-0-23-create-repo-py-zip-source-hardening/), addresses [#16](https://github.com/63Klabs/atlantis-sam-config-scripts/issues/16)
+  - Defaults are 10,000 entries, 25 MiB (26,214,400 bytes) for one entry, and 250 MiB (262,144,000 bytes) for all entries together. The sizes are read from the zip's central directory before any file is extracted.
+  - Every entry counts, including directory entries and entries with the same name. A zip that exceeds a limit stops the script with exit status 1 and no repository is created.
+  - `repositories.source_limits` in `defaults/settings.json` raises the limits. The keys are `max_members`, `max_member_bytes`, and `max_total_bytes`. Keys you leave out keep their defaults. Values must be whole numbers greater than 0. An unknown key or an invalid value stops the script with exit status 1.
+  - **Action for admins of organizations whose source zips exceed the defaults:** add `repositories.source_limits` to `defaults/settings.json` before or right after updating. Without it, `create_repo.py` rejects those sources.
+
+    ```json
+    {
+        "repositories": {
+            "provider": "codecommit",
+            "source_limits": {
+                "max_members": 20000,
+                "max_total_bytes": 524288000
+            }
+        }
+    }
+    ```
+
+  - See [Source zip limits](docs/SCRIPT-GUIDE.md#source-zip-limits) in the script guide.
+- **Script: create_repo.py v0.4.0** and **Library: gh_utils.py v0.3.0** - Capped the size of the downloaded source zip, added request timeouts, and redacted credentials in download failure logs [Spec: 0-0-23-create-repo-py-zip-source-hardening](.kiro/specs/0-0-23-create-repo-py-zip-source-hardening/)
+  - The download of a source zip, from GitHub or S3, stops once it is larger than `max_total_bytes` plus 16 MiB. The script exits with status 1 and no repository is created.
+  - Calls to `requests.get` in `gh_utils.py` now use a 10-second connect timeout and a 60-second read timeout.
+  - Download failure lines in `cli/logs/` redact credentials, such as `user:password@` in a URL, `token=` query values, and access key IDs.
+  - Added `REQUEST_TIMEOUT_SECONDS`, `DownloadSizeExceededError`, and the `max_bytes` parameter of `GitHubUtils.download_zip_from_url()` to `gh_utils.py`. `max_bytes` defaults to `None`, so other callers are unchanged.
 
 
 ## v0.0.22 (2026-11-15)
