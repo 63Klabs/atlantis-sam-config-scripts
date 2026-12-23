@@ -94,7 +94,7 @@ where `<root>` is the repository root quoted with `shlex.quote`, and the target 
 
 6.3 In place of the pull, a dry run SHALL print and log one line that ends with `(DRYRUN)` and says that a real run would pull the latest changes from the repository. In place of the commit and push, it SHALL print and log one line that ends with `(DRYRUN)` and says that a real run would commit the changes and push them to `main` (from `REQUIRED_BRANCH`). The exact text SHALL be decided in the design
 
-6.4 A dry run SHALL CONTINUE TO run the branch check, sign in to AWS when the source needs it, download a GitHub or S3 zip to the system temporary directory and remove it, list each member with its `Would extract`, `Skipping`, or `Failed to extract` line, and write the log under `<repository root>/cli/logs/`
+6.4 A dry run SHALL CONTINUE TO run the branch check, check AWS credentials as a normal run does and start an SSO sign-in if they have expired, whatever the source is, download a GitHub or S3 zip to the system temporary directory and remove it, list each member with its `Would extract`, `Skipping`, or `Failed to extract` line, and write the log under `<repository root>/cli/logs/`
    - SEC-REQUIREMENTS-REQ-9-SEM-377-1 [SECURITY: secure-temp-file] THE UpdateManager SHALL create every GitHub or S3 temporary zip with exclusive creation, an unpredictable name, and owner-only permissions.
 
 6.5 Apart from the log in 6.4, a dry run SHALL create, change, or delete no file or directory under the repository root, and SHALL create no file or directory under the current directory

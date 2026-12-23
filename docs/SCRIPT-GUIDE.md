@@ -79,6 +79,8 @@ For usage info:
 ./cli/create_repo.py -h
 ```
 
+> **Warning**: URLs and locations you give the scripts (`--source`, `updates.source`, template locations) are printed and written to `cli/logs/`. CI systems keep console output. Do not put tokens, passwords, or access keys in a URL. Use your AWS CLI profile for `s3://` locations and your GitHub CLI login for GitHub.
+
 If a source zip contains a path that resolves outside the extraction directory, the script rejects the zip, reports the offending path, and exits with status 1. Nothing is seeded. The repository is created before the zip is checked, so a CodeCommit repository created for the run is deleted. A GitHub repository is kept unless you answer `y` to the "Delete repository? (y/N)" prompt or run the script with `--cleanup-on-failure`.
 
 ## config.py
@@ -92,6 +94,8 @@ For usage info:
 ```bash
 ./cli/config.py -h
 ```
+
+> **Warning**: URLs and locations you give the scripts (`--source`, `updates.source`, template locations) are printed and written to `cli/logs/`. CI systems keep console output. Do not put tokens, passwords, or access keys in a URL. Use your AWS CLI profile for `s3://` locations and your GitHub CLI login for GitHub.
 
 The script reads the files in `defaults/` to pre-fill prompts and skeleton values, but it never writes to them, in any mode. It does not ask whether to save a value as a default. The administrator maintains the files in `defaults/`.
 
@@ -170,6 +174,8 @@ For usage info:
 ./cli/deploy.py -h
 ```
 
+> **Warning**: URLs and locations you give the scripts (`--source`, `updates.source`, template locations) are printed and written to `cli/logs/`. CI systems keep console output. Do not put tokens, passwords, or access keys in a URL. Use your AWS CLI profile for `s3://` locations and your GitHub CLI login for GitHub.
+
 The `prefix`, `project_id`, and `stage_id` arguments follow the same name rule as `config.py`: only lowercase letters, digits, and dashes, no leading dash, and not empty. See [Name rule for prefix, project_id, and stage_id](#name-rule-for-prefix-project_id-and-stage_id). A value that breaks the rule stops the script with exit status 1 before it pulls from git, signs in to AWS, or reads any samconfig. This applies with and without `--headless`.
 
 Templates that include modules from S3 (`AWS::Include` entries) are deployed through a CloudFormation change set. CloudFormation rejects parameters the template does not declare, so `deploy.py` does not send them. A samconfig written by an earlier version of `config.py` can contain such parameters. When any are left out, `deploy.py` prints a warning that names them (not their values) and gives the `config.py` command that removes them from the samconfig. The deployment continues.
@@ -204,7 +210,7 @@ The update script is essential in making sure you have the most current scripts.
 
 > Note: Refer to, or create, your organization's policy reguarding WHO should be performing the updates and WHEN the updates should be performed.
 
-The script is very friendly as it will kindly remind, and perform a pull of the configuration repository before proceeding. It will then push all changes back after completion. This ensures that the push/pull step is not forgotten and all subsequent pulls by developers have the new files!
+The script is very friendly as it will kindly remind, and perform a pull of the configuration repository before proceeding. It will then push all changes back after completion. This ensures that the push/pull step is not forgotten and all subsequent pulls by developers have the new files! Files always go to the repository's target directories (`cli/` and `docs/` by default), whatever directory you run the script from.
 
 The script runs on the `main` branch only (see [Run scripts on the main branch](#run-scripts-on-the-main-branch)). It no longer offers to switch to or create another branch, and it pushes the update to `main`. If your repository's main branch has another name, see [Rename a master branch to main](#rename-a-master-branch-to-main).
 
@@ -214,6 +220,22 @@ For usage info:
 ./cli/update.py -h
 ```
 
+> **Warning**: URLs and locations you give the scripts (`--source`, `updates.source`, template locations) are printed and written to `cli/logs/`. CI systems keep console output. Do not put tokens, passwords, or access keys in a URL. Use your AWS CLI profile for `s3://` locations and your GitHub CLI login for GitHub.
+
+`update.py` redacts credentials it recognizes in the lines that print the source, but redaction only catches known forms. `update.py` downloads GitHub sources without signing in, so a GitHub source must be public.
+
+### Dry run
+
+`./cli/update.py --dryrun` shows what an update would do and changes nothing in the repository.
+
+```bash
+./cli/update.py --dryrun
+```
+
+A dry run checks your AWS credentials first, as a normal run does, and starts an SSO sign-in if they have expired, whatever the source is. It then downloads the zip to the system temporary directory and removes it afterward, lists each member it would extract or skip, and writes the log under `cli/logs/`. It does not ask for confirmation, pull, create or change files or directories, commit, or push. In place of the pull and the commit and push, it prints one line ending in `(DRYRUN)` for each. It does not delete a zip that `updates.source` points to on your local file system.
+
+A dry run exits with status 0 when every member would extract and 1 otherwise.
+
 ### Exit status
 
 `update.py` exits with status 0 when the update was applied: the changes were pushed, there was nothing to commit, or you declined the push. It exits with status 1 on any failure or cancellation, including a failed download, a partial extraction, a failed `git pull`, `git commit`, or `git push`, and Ctrl+C. Headless jobs can check the status:
@@ -222,7 +244,7 @@ For usage info:
 ./cli/update.py --headless || echo "update.py failed"
 ```
 
-If some files fail to extract, the update is not committed or pushed. Restore the target directories (by default `docs` and `cli`), then look for new untracked files the update added:
+If some files fail to extract, the update is not committed or pushed. Restore the target directories (by default `docs` and `cli`), then look for new untracked files the update added. Run these at the root of your SAM config repository. The script prints the same commands in a `git -C <repository root>` form that works from any directory.
 
 ```bash
 git checkout -- docs cli

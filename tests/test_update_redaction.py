@@ -153,6 +153,59 @@ def test_download_zip_github_error_is_redacted_in_console_and_log(monkeypatch, t
     assert list(tmp_path.glob('*.zip')) == []
 
 
+def test_download_zip_redacts_source_in_console_and_log(monkeypatch, tmp_path, capsys):
+    """The 'Downloading zip file from' lines do not show a ?token= secret.
+
+    Validates: Requirements 7.1, 10.7
+    """
+    import requests
+
+    # Keep the temporary zip that download_zip() creates inside tmp_path
+    monkeypatch.setattr(update.tempfile, 'tempdir', str(tmp_path))
+
+    def fake_get(url, *args, **kwargs):
+        raise requests.exceptions.ConnectionError('connection refused')
+
+    monkeypatch.setattr(update.requests, 'get', fake_get)
+    mock_log = MagicMock()
+    monkeypatch.setattr(update, 'Log', mock_log)
+
+    manager = _build_github_manager()
+    manager.source = f'https://github.com/o/r/archive/refs/heads/main.zip?token={SECRET}'
+
+    assert manager.download_zip() is False
+
+    printed = capsys.readouterr().out
+    logged = '\n'.join(str(call.args[0]) for call in mock_log.info.call_args_list)
+
+    assert 'Downloading zip file from' in printed
+    assert 'Downloading zip file from' in logged
+    assert SECRET not in printed
+    assert SECRET not in logged
+    assert 'token=***' in printed
+    assert 'token=***' in logged
+
+
+def test_get_github_repo_info_redacts_token_in_error(monkeypatch):
+    """An invalid GitHub URL holding a token is reported with the token redacted.
+
+    Validates: Requirements 7.2, 10.7
+    """
+    token = 'ghp_' + 'a' * 36
+    mock_console = MagicMock()
+    monkeypatch.setattr(update, 'ConsoleAndLog', mock_console)
+
+    with pytest.raises(Exception, match='Invalid GitHub repository URL') as exc_info:
+        _build_github_manager().get_github_repo_info(f'https://github.com/{token}')
+
+    assert token not in str(exc_info.value)
+    mock_console.error.assert_called_once()
+    message = str(mock_console.error.call_args.args[0])
+    assert 'Invalid GitHub repository URL' in message
+    assert REDACTED in message
+    assert token not in message
+
+
 def test_main_logs_sys_argv_through_redact(monkeypatch):
     """main() writes the argument list to the log with secrets redacted."""
     token = 'ghp_' + 'a1B2c3D4e5' * 4

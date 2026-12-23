@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 
-VERSION = "v0.2.1/2026-12-22"
+VERSION = "v0.2.2/2026-12-23"
 # Created by Chad Kluck with AI assistance from Amazon Q Developer
 
 import os
@@ -13,6 +13,7 @@ import argparse
 import subprocess
 import traceback
 import re
+import shlex
 
 from enum import Enum
 from typing import Dict, List, Literal, Optional, Union
@@ -27,6 +28,10 @@ from lib.gitops import Git, REQUIRED_BRANCH
 # Second line of the error printed when a git command fails after the files were updated
 COMMIT_FAILED_TEXT = "The files were updated locally but not committed."
 PUSH_FAILED_TEXT = f"The update was committed locally but not pushed to {REQUIRED_BRANCH}."
+
+# Lines printed in place of the git steps during --dryrun
+DRYRUN_PULL_TEXT = "Would pull the latest changes from this repository (DRYRUN)"
+DRYRUN_PUSH_TEXT = f"Would commit the changes and push them to {REQUIRED_BRANCH} (DRYRUN)"
 
 if sys.version_info[0] < 3:
     sys.stderr.write("Error: Python 3 is required\n")
@@ -115,6 +120,69 @@ def _redact(text: str) -> str:
     return _TOKEN_PATTERN.sub(REDACTED_TEXT, text)
 
 
+def _escape_member_name(name: str, max_length: int = 200) -> str:
+    """Return a zip member name that is safe to print and log.
+
+    Args:
+        name: The member name, or a value derived from it. Untrusted.
+        max_length: Maximum length of the result, including the quotes and
+            the trailing ``...``. Defaults to 200.
+
+    Returns:
+        ``repr(name)``, cut to ``max_length`` characters and ending with
+        ``...`` when cut. Control characters such as ``\\x1b`` appear as
+        escape sequences, not as raw bytes.
+
+    Example:
+        >>> _escape_member_name("cli/x\\x1b[31m.py")
+        "'cli/x\\\\x1b[31m.py'"
+        >>> _escape_member_name("a" * 500).endswith("...")
+        True
+    """
+    escaped = repr(name)
+    if len(escaped) > max_length:
+        escaped = escaped[:max_length - 3] + '...'
+    return escaped
+
+
+def _resolve_member_path(base_dir: Path, relative_name: str) -> Path:
+    """Resolve a member's destination and require it to stay in base_dir.
+
+    Follows RepositoryCreator._resolve_member_path() in create_repo.py.
+    ``..`` segments, absolute names, sibling directories that share the
+    base directory's name prefix, and symlinks that lead out of the base
+    directory are all detected, because the destination is resolved before
+    it is compared. A name that resolves to base_dir itself is accepted.
+
+    Args:
+        base_dir: The resolved base directory, ``(<repository root> /
+            <target directory>).resolve()``. It is not resolved again, so a
+            caller that passes an unresolved path gets rejections, not escapes.
+        relative_name: The member name after ``<zipped_dir><target dir>/``.
+            Untrusted.
+
+    Returns:
+        The resolved destination: base_dir or a path inside it. This is the
+        path to write to, so the path that was checked is the path used.
+
+    Raises:
+        ValueError: "Attempted path traversal in zip file" when the resolved
+            destination is not base_dir or inside it.
+
+    Example:
+        >>> _resolve_member_path(Path("/repo/cli"), "lib/a.py")
+        PosixPath('/repo/cli/lib/a.py')
+        >>> _resolve_member_path(Path("/repo/cli"), "../cli-other/x.py")
+        Traceback (most recent call last):
+        ...
+        ValueError: Attempted path traversal in zip file
+    """
+    destination = (base_dir / relative_name).resolve()
+    if not destination.is_relative_to(base_dir):
+        raise ValueError("Attempted path traversal in zip file")
+    return destination
+
+
 def _redacted_traceback() -> str:
     """Return the current exception's traceback with secrets removed.
 
@@ -153,29 +221,37 @@ def _remove_temp_zip(path: str) -> None:
     Log.info(f"Temporary zip file {path} removed after the download did not complete")
 
 
-def _get_extraction_failure_lines(failed_count: int, target_dirs: List[str], is_dryrun: bool) -> List[str]:
+def _get_extraction_failure_lines(failed_count: int, target_dirs: List[str], is_dryrun: bool,
+                                  repo_root: Path) -> List[str]:
     """Build the error lines for an extraction where some files failed.
+
+    The restore commands use the ``git -C <repository root>`` form, so they
+    work from any directory. The root is quoted with ``shlex.quote()``. The
+    target directories are not quoted because argument validation limits them
+    to ``docs`` and ``cli``.
 
     Args:
         failed_count: Number of zip members that failed to extract.
         target_dirs: The configured target directories, in settings order.
         is_dryrun: True when ``--dryrun`` is set. No files were written, so
             no restore steps are given.
+        repo_root: The repository root that the files were written under.
 
     Returns:
         List[str]: One line with the count, followed by two restore lines
         unless ``is_dryrun`` is True.
 
     Example:
-        >>> _get_extraction_failure_lines(2, ['docs', 'cli'], False)
+        >>> _get_extraction_failure_lines(2, ['docs', 'cli'], False, Path('/srv/my repo'))
         ['Failed to extract 2 file(s) from the zip.',
-         'To restore the working tree, run: git checkout -- docs cli',
-         "Then run 'git status' to find new untracked files added by the update."]
+         "To restore the working tree, run: git -C '/srv/my repo' checkout -- docs cli",
+         "Then run 'git -C '/srv/my repo' status' to find new untracked files added by the update."]
     """
     lines = [f"Failed to extract {failed_count} file(s) from the zip."]
     if not is_dryrun:
-        lines.append(f"To restore the working tree, run: git checkout -- {' '.join(target_dirs)}")
-        lines.append("Then run 'git status' to find new untracked files added by the update.")
+        root = shlex.quote(str(repo_root))
+        lines.append(f"To restore the working tree, run: git -C {root} checkout -- {' '.join(target_dirs)}")
+        lines.append(f"Then run 'git -C {root} status' to find new untracked files added by the update.")
     return lines
 
 
@@ -395,7 +471,7 @@ class UpdateManager:
             }
 
         except IndexError:
-            ConsoleAndLog.error(f"Invalid GitHub repository URL {source}")
+            ConsoleAndLog.error(f"Invalid GitHub repository URL {_redact(source)}")
             raise Exception("Invalid GitHub repository URL")
         
     def get_latest_github_release(self, owner: str, repo: str) -> str:
@@ -446,8 +522,8 @@ class UpdateManager:
             KeyboardInterrupt: When the download is interrupted. The temporary
                 file is removed first.
         """
-        click.echo(Colorize.output_with_value("Downloading zip file from ", self.source))
-        Log.info(f"Downloading zip file from {self.source}")
+        click.echo(Colorize.output_with_value("Downloading zip file from ", _redact(self.source)))
+        Log.info(f"Downloading zip file from {_redact(self.source)}")
 
         # Local and invalid sources are handled before any temporary file exists
         if self.src_type == "local":
@@ -511,10 +587,26 @@ class UpdateManager:
         """Update the target directories from a zip file.
 
         Extracts every allowed file under the configured target directories.
-        With ``--dryrun`` nothing is written. A member that fails (for example
-        a path traversal attempt) is reported and counted, and extraction
+        Files are written under ``<repository root>/<target dir>``, where the
+        repository root is ``Git.get_repo_root()``, whatever the current
+        directory is. With ``--dryrun`` nothing is written.
+
+        A member whose resolved destination leaves its target directory (by
+        ``..`` segments, an absolute name, a sibling directory that shares the
+        target directory's name prefix, or a symlink) is rejected. The check
+        runs before the extension check, so it applies to every extension. A
+        rejected member is reported and counted as a failure, and extraction
         continues with the remaining members. Files skipped by extension are
         not counted as failures.
+
+        Parent directories are created only in a normal run, only for a file
+        that is written, and immediately before it is written. A dry run, a
+        member skipped by extension, a rejected member, and a directory entry
+        create no directory, so a directory that exists only as an empty
+        directory entry in the zip is not created.
+
+        Member names are untrusted. Every value derived from a member name is
+        escaped before it is printed or logged.
 
         Args:
             zip_location: Path of the zip file to read.
@@ -531,24 +623,16 @@ class UpdateManager:
         click.echo(Colorize.output_with_value("Updating from zip file:", zip_location))
         Log.info(f"Updating from zip file: {zip_location}")
         try:
+            repo_root = Git.get_repo_root()
+
+            # One resolved base directory per target directory
+            base_dirs = {
+                target_dir: (repo_root / target_dir).resolve()
+                for target_dir in self.target_dirs
+            }
 
             # If the zip file is from github, then the extracted base path will be <repo>-<tag>
             zipped_dir = ""
-            # if self.src_type == "github":
-            #     result = self.get_github_repo_info(self.source)
-            #     repo = result['repo']
-            #     tag = result['tag']
-
-            #     if tag == "":
-            #         tag = "main"
-
-            #     print(f"Repo: {repo} Tag: {tag}")
-            #     zipped_dir = f"{repo}-{tag}/"
-
-            # print(f"Zipped dir: {zipped_dir}")
-
-            # ConsoleAndLog.info(f"Extracted directory: {zipped_dir}")
-            # ConsoleAndLog.info(f"Target directories: {self.target_dirs}")
 
             with zipfile.ZipFile(zip_location, 'r') as zip_ref:
 
@@ -562,67 +646,68 @@ class UpdateManager:
                     # There should be only one top-level directory in a GitHub zip
                     zipped_dir = list(top_level_dirs)[0] + "/"
 
-                print(f"Zipped dir: {zipped_dir}")
+                print(f"Zipped dir: {_escape_member_name(zipped_dir)}")
 
-                ConsoleAndLog.info(f"Extracted directory: {zipped_dir}")
+                ConsoleAndLog.info(f"Extracted directory: {_escape_member_name(zipped_dir)}")
                 ConsoleAndLog.info(f"Target directories: {self.target_dirs}")
 
                 # Extract only the directories we want
                 for file_info in zip_ref.filelist:
                     for target_dir in self.target_dirs:
                         src_dir = zipped_dir + target_dir + '/'
-                        if file_info.filename.startswith(src_dir):
-                            try:
-                                # Get the relative path by removing the source directory prefix
-                                relative_path = file_info.filename[len(src_dir):]
-                                
-                                # Create the full destination path
-                                dest_path = os.path.join(target_dir, relative_path)
+                        if not file_info.filename.startswith(src_dir):
+                            continue
+                        try:
+                            relative_name = file_info.filename[len(src_dir):]
 
-                                # Ensure the destination path is safe
-                                dest = os.path.abspath(dest_path)
-                                if not dest.startswith(os.path.abspath(target_dir)):
-                                    raise ValueError("Attempted path traversal in zip file")
-                                
-                                # Create parent directories if they don't exist
-                                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                            # Containment first, so it applies to every extension
+                            dest = _resolve_member_path(base_dirs[target_dir], relative_name)
 
-                                shortened_path = str(Path(*Path(file_info.filename).parts[-2:]))
-                                dest_shortend_path = str(Path(*Path(dest).parts[-2:]))
-                                
-                                # Check if we care about the file
-                                if not self.is_allowed_file(file_info.filename):
-                                    ConsoleAndLog.info(f"Skipping file based on extension: {shortened_path}")
-                                    continue
+                            shortened_path = _escape_member_name(
+                                str(Path(*Path(file_info.filename).parts[-2:]))
+                            )
+                            dest_shortened_path = _escape_member_name(
+                                str(Path(*dest.parts[-2:]))
+                            )
 
+                            # Check if we care about the file
+                            if not self.is_allowed_file(file_info.filename):
+                                ConsoleAndLog.info(f"Skipping file based on extension: {shortened_path}")
+                                continue
 
-                                if not self.dryrun:
+                            # Dry run: report only, create nothing
+                            if self.dryrun:
+                                ConsoleAndLog.info(f"Would extract {shortened_path} to {dest_shortened_path} (DRYRUN)")
+                                continue
 
-                                    ConsoleAndLog.info(f"Extracting {shortened_path} to {dest_shortend_path}")
+                            ConsoleAndLog.info(f"Extracting {shortened_path} to {dest_shortened_path}")
 
-                                    # Extract the file content and write it to the correct location
-                                    with zip_ref.open(file_info) as source, open(dest, 'wb') as target:
-                                        target.write(source.read())
-                                else:
-                                    ConsoleAndLog.info(f"Would extract {shortened_path} to {dest_shortend_path} (DRYRUN)")
+                            # Create the parent directory only for a file that is written
+                            dest.parent.mkdir(parents=True, exist_ok=True)
 
-                            except Exception as e:
-                                ConsoleAndLog.error(f"Failed to extract {file_info.filename}: {_redact(str(e))}")
-                                Log.error(f"Error occurred at:\n{_redacted_traceback()}")
-                                failed_count += 1
-                            
+                            # Extract the file content and write it to the correct location
+                            with zip_ref.open(file_info) as source, open(dest, 'wb') as target:
+                                target.write(source.read())
+
+                        except Exception as e:
+                            ConsoleAndLog.error(
+                                f"Failed to extract {_escape_member_name(file_info.filename)}: {_redact(str(e))}"
+                            )
+                            Log.error(f"Error occurred at:\n{_redacted_traceback()}")
+                            failed_count += 1
+
         except Exception as e:
             ConsoleAndLog.error(f"Error updating from zip: {_redact(str(e))}")
             Log.error(f"Error occurred at:\n{_redacted_traceback()}")
             return False
 
         if failed_count > 0:
-            for line in _get_extraction_failure_lines(failed_count, self.target_dirs, self.dryrun):
+            for line in _get_extraction_failure_lines(failed_count, self.target_dirs, self.dryrun, repo_root):
                 ConsoleAndLog.error(line)
             return False
 
         return True
-    
+
     def is_allowed_file(self, filename: str) -> bool:
         # Define allowed files
         allowed_extensions = {'.py', '.sh', '.md', '.txt', '.json', '.toml'}
@@ -908,7 +993,7 @@ Examples:
     --headless
         Run with no user interaction for automated tasks.
     --dryrun
-        Perform all actions (including git) but do not update files from zip.
+        Show what would be extracted. Does not prompt, pull, write files or directories, commit, or push.
     --no-browser
         For an AWS SSO login session, whether or not to set the --no-browser flag.
 
@@ -916,6 +1001,7 @@ Examples:
 Settings (defaults/settings.json):
 
 The latest release from the GitHub repository will be used by default if no "updates" property is specified in settings.json 
+"updates.source" is printed and written to cli/logs/. It must not contain tokens, passwords, or access keys.
 
 Otherwise, you can customize where updates are downloaded from:
 
@@ -1036,7 +1122,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--dryrun',
                         action='store_true',  # This makes it a flag
                         default=False,        # Default value when flag is not used
-                        help='Perform all actions (including git) but do not update files from zip.')
+                        help='Show what would be extracted. Does not prompt, pull, write files or directories, commit, or push.')
     parser.add_argument('--no-browser',
                         action='store_true',  # This makes it a flag
                         default=False,        # Default value when flag is not used
@@ -1050,11 +1136,14 @@ def main() -> int:
     """Run the update and return the process exit status.
 
     Parses arguments, stops on a branch other than main, then confirms,
-    pulls, downloads, extracts, commits, and pushes.
+    pulls, downloads, extracts, commits, and pushes. With ``--dryrun``, skips
+    both confirmations, ``git pull``, and the commit and push, and prints a
+    ``(DRYRUN)`` line in place of each git step. A local-source zip is kept.
 
     Returns:
         int: 0 when the update was applied (pushed, nothing to commit, or
-        push declined). 1 on any failure or cancellation.
+        push declined). A dry run returns 0 when every member would extract.
+        1 on any failure or cancellation.
 
     Raises:
         SystemExit: From ``parse_args()`` for ``-h`` or invalid arguments, and
@@ -1084,20 +1173,23 @@ def main() -> int:
         click.echo(Colorize.divider("="))
         print()
 
-        # Get confirmation to proceed
-        if not git_manager.confirm_update():
+        # Get confirmation to proceed (a dry run does not prompt)
+        if not args.dryrun and not git_manager.confirm_update():
             ConsoleAndLog.info("Update cancelled by user.")
             return 1
 
-        # Pull changes if requested
-        pull_result = git_manager.pull_changes()
-        if pull_result is PullOutcome.FAILED:
-            if args.headless:
-                return 1
-            if not click.confirm("Continue despite git pull failure?", default=False):
-                Log.info("Update stopped: user chose not to continue after the git pull failure")
-                return 1
-            Log.info("User chose to continue despite the git pull failure")
+        # Pull changes if requested (a dry run runs no git command)
+        if args.dryrun:
+            ConsoleAndLog.info(DRYRUN_PULL_TEXT)
+        else:
+            pull_result = git_manager.pull_changes()
+            if pull_result is PullOutcome.FAILED:
+                if args.headless:
+                    return 1
+                if not click.confirm("Continue despite git pull failure?", default=False):
+                    Log.info("Update stopped: user chose not to continue after the git pull failure")
+                    return 1
+                Log.info("User chose to continue despite the git pull failure")
 
         # Perform Update
         try:
@@ -1109,7 +1201,7 @@ def main() -> int:
                 return 1
 
             # After downloading the zip file but before updating
-            if not git_manager.final_confirm_update():
+            if not args.dryrun and not git_manager.final_confirm_update():
                 return 1
 
             is_updated = update_manager.update_from_zip(zip_loc)
@@ -1128,7 +1220,9 @@ def main() -> int:
             Log.error(f"Error occurred at:\n{_redacted_traceback()}")
             return 1
         finally:
-            if zip_loc and os.path.exists(zip_loc):
+            # A dry run keeps a local-source zip: it is the admin's file, not a temporary download
+            is_kept_local_zip = args.dryrun and update_manager.src_type == "local"
+            if zip_loc and not is_kept_local_zip and os.path.exists(zip_loc):
                 os.remove(zip_loc)
                 click.echo(Colorize.output_with_value("Temporary zip file removed:", zip_loc))
                 Log.info(f"Temporary zip file {zip_loc} removed")
@@ -1140,6 +1234,11 @@ def main() -> int:
 
         click.echo(Colorize.success("\nUpdate completed successfully!"))
         Log.info("Update completed successfully!")
+
+        # A dry run runs no git status, add, commit, or push
+        if args.dryrun:
+            ConsoleAndLog.info(DRYRUN_PUSH_TEXT)
+            return 0
 
         push_result = git_manager.push_changes()
         if push_result is True:

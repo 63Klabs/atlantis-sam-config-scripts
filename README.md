@@ -251,6 +251,8 @@ The following settings may be updated in the `defaults/settings.json` file:
 }
 ```
 
+> **Warning**: URLs and locations you give the scripts (`--source`, `updates.source`, template locations) are printed and written to `cli/logs/`. CI systems keep console output. Do not put tokens, passwords, or access keys in a URL. Use your AWS CLI profile for `s3://` locations and your GitHub CLI login for GitHub.
+
 The above settings will pull the latest release from the 63Klabs configuration repository and update both the "docs" and "cli" directories.
 
 For additional update settings, run the following command:

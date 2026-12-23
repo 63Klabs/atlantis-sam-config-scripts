@@ -115,6 +115,27 @@ def test_github_download_succeeds_returns_path_of_file_with_content(temp_dir, lo
     assert list(temp_dir.iterdir()) == [returned]
 
 
+@pytest.mark.skipif(sys.platform == 'win32', reason='POSIX file modes do not apply on Windows')
+def test_github_download_temp_zip_is_owner_only_and_has_unpredictable_name(temp_dir, log_mock):
+    """Validates: Requirements 6.4, SEC-REQUIREMENTS-REQ-9-SEM-377-1"""
+    response = SimpleNamespace(content=ZIP_BYTES, raise_for_status=lambda: None)
+    paths = []
+    try:
+        with patch('requests.get', return_value=response):
+            for _ in range(2):
+                paths.append(Path(_build_manager('github', GITHUB_SOURCE).download_zip()))
+
+        assert paths[0] != paths[1]
+        for path in paths:
+            assert path.parent == Path(tempfile.gettempdir())
+            assert path.stat().st_mode & 0o777 == 0o600
+    finally:
+        for path in paths:
+            path.unlink(missing_ok=True)
+
+    assert list(temp_dir.iterdir()) == []
+
+
 def test_local_source_returns_path_and_creates_no_temp_file(temp_dir, log_mock, tmp_path):
     """Validates: Requirements 5.4, 10.9"""
     local_zip = tmp_path / 'local' / 'update.zip'

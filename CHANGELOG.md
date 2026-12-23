@@ -104,6 +104,24 @@ To update your local cli scripts from GitHub repository:
     git commit -m "Remove stray log directories and ignore **/cli/logs/"
     ```
 
+- **Script: update.py v0.2.2** - Fixed files being extracted relative to the current directory [Spec: 0-0-23-update-py-dryrun-creates-target-directories](.kiro/specs/0-0-23-update-py-dryrun-creates-target-directories/), addresses [#23](https://github.com/63Klabs/atlantis-sam-config-scripts/issues/23)
+  - Files always go to the repository's `cli/` and `docs/`, whatever the current directory. Running `update.py` from `cli/` or any other directory no longer creates a second `cli/` or `docs/` tree there.
+  - The restore lines printed after a failed extraction now use a `git -C <repository root>` form that works from any directory.
+- **Script: update.py v0.2.2** - Fixed `--dryrun` and skipped, rejected, or empty zip members creating directories and changing the repository [Spec: 0-0-23-update-py-dryrun-creates-target-directories](.kiro/specs/0-0-23-update-py-dryrun-creates-target-directories/), addresses [#25](https://github.com/63Klabs/atlantis-sam-config-scripts/issues/25)
+  - Directories are created only for files that are written. A dry run, a skipped member, a rejected member, and an empty directory entry no longer create directories.
+  - A dry run no longer asks for confirmation, pulls, commits, or pushes. It prints two `(DRYRUN)` lines in place of the git steps. Headless CI jobs that used `--dryrun` to pull or push stop doing so.
+  - A dry run no longer deletes a local-source zip.
+  - The first run that installs this fix still runs the old code. Run it from the repository root without `--dryrun`. Later runs use the new behavior.
+  - **Action for admins:** the update does not delete anything left by earlier runs. Stray `cli/` and `docs/` trees may exist in any directory `update.py` was run from. In the SAM config repository, these commands list what earlier runs left behind:
+
+    ```bash
+    # Run at the root of your SAM config repository, on main
+    # Empty directories left by earlier dry runs and skipped members
+    find cli docs -type d -empty
+    # Committed trees from runs started in cli/
+    git ls-files -- 'cli/cli/*' 'cli/docs/*'
+    ```
+
 ### Security
 - **Script: config.py v0.2.1** - Rejected `prefix`, `project_id`, and `stage_id` values that contain anything other than lowercase letters, digits, and dashes, or that start with a dash [Spec: 0-0-23-config-py-validate-prefix-and-project-id](.kiro/specs/0-0-23-config-py-validate-prefix-and-project-id/), addresses [#18](https://github.com/63Klabs/atlantis-sam-config-scripts/issues/18)
   - The check runs before any file, git, or AWS access, in interactive, `--skeleton`, and `--headless` modes. An invalid value stops the run with a clear error and exit status 1.
@@ -117,6 +135,13 @@ To update your local cli scripts from GitHub repository:
   - Existing samconfig directories whose names contain other characters (for example uppercase letters or underscores) must be renamed before these scripts accept them.
 - **Library: atlantis.py v0.3.0** - Added the name rule and its helpers [Spec: 0-0-23-config-py-validate-prefix-and-project-id](.kiro/specs/0-0-23-config-py-validate-prefix-and-project-id/), addresses [#18](https://github.com/63Klabs/atlantis-sam-config-scripts/issues/18)
   - Added `NAME_ARGUMENT_PATTERN`, `NAME_ARGUMENT_RULE_TEXT`, `Utils.is_valid_name_argument()`, `Utils.get_name_argument_errors()`, and `Utils.exit_on_name_argument_errors()`
+- **Script: update.py v0.2.2** - Checked each zip member against its resolved destination, and escaped member names in output [Spec: 0-0-23-update-py-dryrun-creates-target-directories](.kiro/specs/0-0-23-update-py-dryrun-creates-target-directories/), addresses [#22](https://github.com/63Klabs/atlantis-sam-config-scripts/issues/22)
+  - A member whose resolved destination is outside the target directory is rejected as a per-file failure. This includes sibling-prefix names such as `cli/../cli-other/x.py`, which a string-prefix check let through.
+  - A member that would leave `cli/` or `docs/` through a symlink is now rejected.
+  - Zip member names are escaped in console and log output, so control characters in a name cannot change what the terminal shows.
+- **Script: update.py v0.2.2** - Redacted credentials in the `Downloading zip file from` and `Invalid GitHub repository URL` lines, and added warnings about credentials in URLs [Spec: 0-0-23-update-py-dryrun-creates-target-directories](.kiro/specs/0-0-23-update-py-dryrun-creates-target-directories/), addresses [#24](https://github.com/63Klabs/atlantis-sam-config-scripts/issues/24)
+  - `docs/SCRIPT-GUIDE.md`, `README.md`, and `update.py -h` now warn not to put tokens, passwords, or access keys in a URL. Source URLs are printed and written to `cli/logs/`.
+  - Redaction only catches known forms. Do not rely on it to protect a secret placed in a URL.
 
 
 ## v0.0.22 (2026-11-15)

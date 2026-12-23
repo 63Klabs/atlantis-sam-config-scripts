@@ -29,6 +29,8 @@ import requests
 # Add cli directory to path for imports
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'cli'))
 
+from lib.gitops import Git
+
 update = importlib.import_module('update')
 UPDATE_SCRIPT = Path(__file__).resolve().parent.parent / 'cli' / 'update.py'
 
@@ -395,6 +397,103 @@ class TestMainExitStatus:
         _assert_no_traceback_line(output)
 
 
+class TestDryRun:
+    """--dryrun prompts for nothing, runs no git command, and keeps a local zip.
+
+    Requirements: 6.1 to 6.3, 6.6, 6.7, 6.9, 10.6, 10.9
+    """
+
+    @pytest.fixture(autouse=True)
+    def no_prompts(self):
+        """Fail the test if any prompt or confirmation is shown."""
+        with patch.object(update.Colorize, 'prompt',
+                          side_effect=AssertionError('unexpected Colorize.prompt')) as prompt, \
+                patch.object(update.click, 'confirm',
+                             side_effect=AssertionError('unexpected click.confirm')) as confirm:
+            yield SimpleNamespace(prompt=prompt, confirm=confirm)
+
+    @staticmethod
+    def _logged_info(log_mocks):
+        return '\n'.join(str(call.args[0]) for call in log_mocks.log.info.call_args_list)
+
+    @staticmethod
+    def _console_info(log_mocks):
+        return [call.args[0] for call in log_mocks.console.info.call_args_list]
+
+    def test_interactive_clean_returns_0_without_prompts_or_git(
+            self, manager, run_mock, monkeypatch, no_prompts, log_mocks):
+        manager.src_type = 'github'
+        confirm_update = _spy(monkeypatch, 'confirm_update')
+        final_confirm = _spy(monkeypatch, 'final_confirm_update')
+        pull = _spy(monkeypatch, 'pull_changes')
+        push = _spy(monkeypatch, 'push_changes')
+        assert _run_main(['update.py', '--dryrun'], manager) == 0
+        confirm_update.assert_not_called()
+        final_confirm.assert_not_called()
+        pull.assert_not_called()
+        push.assert_not_called()
+        no_prompts.prompt.assert_not_called()
+        no_prompts.confirm.assert_not_called()
+        run_mock.assert_not_called()
+        console_lines = self._console_info(log_mocks)
+        assert update.DRYRUN_PULL_TEXT in console_lines
+        assert update.DRYRUN_PUSH_TEXT in console_lines
+        manager.update_from_zip.assert_called_once()
+
+    def test_interactive_extraction_fails_returns_1_without_git(
+            self, manager, run_mock, log_mocks, capsys):
+        manager.src_type = 'github'
+        manager.update_from_zip.return_value = False
+        assert _run_main(['update.py', '--dryrun'], manager) == 1
+        run_mock.assert_not_called()
+        console_lines = self._console_info(log_mocks)
+        assert update.DRYRUN_PULL_TEXT in console_lines
+        assert update.DRYRUN_PUSH_TEXT not in console_lines
+        assert 'Update failed!' in _output(capsys)
+
+    def test_headless_clean_returns_0_without_git(self, manager, run_mock, log_mocks):
+        manager.src_type = 'github'
+        assert _run_main(['update.py', '--headless', '--dryrun'], manager) == 0
+        run_mock.assert_not_called()
+        console_lines = self._console_info(log_mocks)
+        assert update.DRYRUN_PULL_TEXT in console_lines
+        assert update.DRYRUN_PUSH_TEXT in console_lines
+
+    @pytest.mark.parametrize(
+        'outcome, expected_code',
+        [(True, 0), (False, 1), (KeyboardInterrupt, 1)],
+        ids=['clean', 'failure', 'keyboard_interrupt'],
+    )
+    def test_local_source_zip_is_kept(
+            self, outcome, expected_code, manager, run_mock, zip_file, capsys, log_mocks):
+        manager.src_type = 'local'
+        if outcome is KeyboardInterrupt:
+            manager.update_from_zip.side_effect = KeyboardInterrupt
+        else:
+            manager.update_from_zip.return_value = outcome
+        assert _run_main(['update.py', '--headless', '--dryrun'], manager) == expected_code
+        assert zip_file.exists()
+        assert zip_file.read_bytes() == b'zip'
+        assert 'Temporary zip file removed' not in _output(capsys)
+        assert 'Temporary zip file' not in self._logged_info(log_mocks)
+        run_mock.assert_not_called()
+
+    def test_github_source_zip_is_removed(self, manager, run_mock, zip_file, capsys, log_mocks):
+        manager.src_type = 'github'
+        assert _run_main(['update.py', '--headless', '--dryrun'], manager) == 0
+        assert not zip_file.exists()
+        assert 'Temporary zip file removed:' in _output(capsys)
+        assert 'Temporary zip file' in self._logged_info(log_mocks)
+        run_mock.assert_not_called()
+
+    def test_normal_run_local_source_zip_is_removed(
+            self, manager, run_mock, zip_file, capsys):
+        manager.src_type = 'local'
+        assert _run_main(HEADLESS_ARGV, manager) == 0
+        assert not zip_file.exists()
+        assert 'Temporary zip file removed:' in _output(capsys)
+
+
 def _snapshot_cli_files():
     """Return the files under cli/ except logs and bytecode caches."""
     cli_dir = UPDATE_SCRIPT.parent
@@ -424,9 +523,16 @@ class TestEntryPoint:
     def test_entry_point_exit_status(
             self, download_fails, expected_code, run_mock, tmp_path, monkeypatch):
         # run_path builds a fresh namespace, so update.UpdateManager cannot be
-        # patched. Patch what that namespace imports instead. The working
-        # directory is a temporary one so nothing relative lands in the repository.
-        monkeypatch.chdir(tmp_path)
+        # patched. Patch what that namespace imports instead. The namespace
+        # imports the same lib.gitops.Git class from sys.modules, so patching
+        # get_repo_root on it applies there, like the branch_check patch.
+        # The repository root and the working directory are separate temporary
+        # directories, so nothing lands in the checkout.
+        repo_root = tmp_path / 'root'
+        repo_root.mkdir()
+        cwd = tmp_path / 'cwd'
+        cwd.mkdir()
+        monkeypatch.chdir(cwd)
         # The fresh namespace imports the same tempfile module, so the
         # downloaded zip is written under tmp_path, not the system temp directory
         temp_dir = tmp_path / 'tempdir'
@@ -448,6 +554,11 @@ class TestEntryPoint:
         with patch.object(sys, 'argv', ['update.py', '--headless', '--dryrun']), \
                 patch('lib.atlantis.DefaultsLoader', loader), \
                 patch('lib.aws_session.AWSSessionManager') as session, \
+                patch.object(Git, 'get_repo_root', return_value=repo_root), \
+                patch('lib.tools.Colorize.prompt',
+                      side_effect=AssertionError('unexpected Colorize.prompt')) as prompt_mock, \
+                patch('click.confirm',
+                      side_effect=AssertionError('unexpected click.confirm')) as confirm_mock, \
                 patch('requests.get', **get_kwargs) as get_mock:
             with pytest.raises(SystemExit) as exit_info:
                 runpy.run_path(str(UPDATE_SCRIPT), run_name='__main__')
@@ -457,9 +568,18 @@ class TestEntryPoint:
         session.assert_called_once()
         get_mock.assert_called_once()
         assert get_mock.call_args.args[0].startswith('https://github.com/63klabs/')
-        # The dry run writes no file (it may create the empty target directory),
-        # and no file under cli/ in the repository changed
-        assert not [path for path in tmp_path.rglob('*') if path.is_file()]
+        # A dry run shows no prompt and runs no git command
+        prompt_mock.assert_not_called()
+        confirm_mock.assert_not_called()
+        forbidden = {'pull', 'status', 'add', 'commit', 'push'}
+        assert not [command for command in _git_commands(run_mock)
+                    if command[0] == 'git' and command[1] in forbidden]
+        # The dry run creates no file or directory under the root or the
+        # working directory, and no file under cli/ in the repository changed
+        assert not (repo_root / 'cli').exists()
+        assert not (repo_root / 'docs').exists()
+        assert list(repo_root.iterdir()) == []
+        assert list(cwd.iterdir()) == []
         assert _snapshot_cli_files() == before
         # No temporary zip is left behind after a failed or applied update
         assert list(temp_dir.glob('*.zip')) == []
