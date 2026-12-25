@@ -227,7 +227,7 @@ Make `cli/create_repo.py` download and check the source zip before it creates th
   - Ensure all tests pass, ask the user if questions arise.
   - _Requirements: 10.5, 11.1, 12.1 to 12.8, 13.4_
 
-- [~] 17. Release verification (maintainer task)
+- [x] 17. Release verification (maintainer task)
   - **The agent does not create, seed, or delete real repositories, or call AWS or GitHub, without the maintainer's go-ahead. Use a test AWS account and a scratch SAM config clone on `main`.**
   - **Normal run (requirement 13.1):** run `./cli/create_repo.py <scratch-name>` with an application starter. Confirm the repository is created, seeded, and merged as before, and its description is `Repository seeded from <source>`.
   - **Limit rejection (requirement 13.2):** set `repositories.source_limits.max_members` below the starter's entry count, run the same command with a new name, and confirm the limit message, exit status 1, and that no repository with that name exists. Remove the setting afterward.

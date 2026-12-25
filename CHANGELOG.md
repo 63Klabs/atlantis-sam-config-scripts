@@ -9,7 +9,7 @@ To update your local cli scripts from GitHub repository:
 - The scripts are still in BETA and features are still being added and tested.
 - Report any issues or requests via the [Issues page in the GitHub repository](https://github.com/63Klabs/atlantis-sam-config-scripts/issues)
 
-## v0.0.23 (unreleased)
+## v0.0.23 (2026-12-25)
 
 ### Added
 - **Library: gitops.py v0.1.0** - Added the branch check shared by all CLI scripts [Spec: 0-0-23-ensure-scripts-are-running-on-the-main-branch](.kiro/specs/0-0-23-ensure-scripts-are-running-on-the-main-branch/), addresses [#13](https://github.com/63Klabs/atlantis-sam-config-scripts/issues/13)
